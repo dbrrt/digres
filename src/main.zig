@@ -10,7 +10,12 @@ pub fn main(init: std.process.Init) !u8 {
     var stderr: std.Io.File.Writer = .init(.stderr(), init.io, &stderr_buffer);
 
     const user_args = if (args.len > 0) args[1..] else args;
-    const exit_code = try digres.cli.run(user_args, &stdout.interface, &stderr.interface);
+    const exit_code = try digres.cli.run(.{
+        .io = init.io,
+        .gpa = init.gpa,
+        .stdout = &stdout.interface,
+        .stderr = &stderr.interface,
+    }, user_args);
 
     try stdout.interface.flush();
     try stderr.interface.flush();
