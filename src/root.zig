@@ -2,6 +2,7 @@
 //!
 //! All logic lives in this module; `main.zig` only connects it to the process.
 
+pub const blob_store = @import("blob_store.zig");
 pub const cli = @import("cli.zig");
 pub const config = @import("config.zig");
 pub const diag = @import("diag.zig");
@@ -10,6 +11,8 @@ pub const files = @import("files.zig");
 pub const lifecycle = @import("lifecycle.zig");
 pub const log = @import("log.zig");
 pub const memory = @import("memory.zig");
+pub const page = @import("page.zig");
+pub const page_store = @import("page_store.zig");
 pub const sim = @import("sim.zig");
 
 test {
