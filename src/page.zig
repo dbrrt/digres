@@ -99,9 +99,14 @@ pub const Page = struct {
         return true;
     }
 
-    /// Number of slots, including unused ones.
+    /// Everything after the header, for pages that hold no items.
+    pub fn body(page: *Page) *[size - header_size]u8 {
+        return page.bytes[header_size..];
+    }
+
+    /// Number of slots, including unused ones. A new page has none.
     pub fn slotCount(page: *const Page) u16 {
-        return (page.get16(lower_at) - header_size) / slot_size;
+        return (page.get16(lower_at) -| header_size) / slot_size;
     }
 
     /// The item in a slot, or null if the slot is unused or does not exist.

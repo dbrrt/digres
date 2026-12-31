@@ -3,15 +3,13 @@
 const std = @import("std");
 const Io = std.Io;
 const posix = std.posix;
+const Control = @import("control.zig").Control;
+const DirFiles = @import("files.zig").DirFiles;
 const Diagnostics = @import("diag.zig").Diagnostics;
 const SqlError = @import("diag.zig").Error;
 
-const version_file = "DIGRES_VERSION";
 const config_file = "digres.conf";
 const lock_file = "digres.lock";
-
-/// Raised when the layout of the data directory changes.
-const layout_version = "1";
 
 const default_config =
     \\# Digres settings. Changes take effect when the server starts.
@@ -42,9 +40,9 @@ pub fn initDirectory(io: Io, diag: *Diagnostics, path: []const u8) SqlError!void
 
     dir.writeFile(io, .{ .sub_path = config_file, .data = default_config }) catch |err|
         return ioFailure(diag, "write", config_file, err);
-    // The version file is last: a directory without it was not fully created.
-    dir.writeFile(io, .{ .sub_path = version_file, .data = layout_version ++ "\n" }) catch |err|
-        return ioFailure(diag, "write", version_file, err);
+    // The control file is last: a directory without it was not fully created.
+    var dir_files: DirFiles = .{ .io = io, .dir = dir };
+    try Control.create(io).save(diag, dir_files.files());
 }
 
 /// Proof that this process is the only server on a data directory.
@@ -153,22 +151,11 @@ fn openDirectory(io: Io, diag: *Diagnostics, path: []const u8) SqlError!Io.Dir {
         return ioFailure(diag, "open directory", path, err);
     errdefer dir.close(io);
 
-    var buffer: [32]u8 = undefined;
-    const text = dir.readFile(io, version_file, &buffer) catch |err| switch (err) {
-        error.FileNotFound => {
-            const failure = diag.fail(.io_error, "\"{s}\" is not a digres data directory", .{path});
-            diag.setHint("Create one with \"digres init\".", .{});
-            return failure;
-        },
-        else => return ioFailure(diag, "read", version_file, err),
-    };
-    const found = std.mem.trim(u8, text, " \n");
-    if (!std.mem.eql(u8, found, layout_version)) {
-        return diag.fail(
-            .feature_not_supported,
-            "data directory has layout version {s}, but this server needs " ++ layout_version,
-            .{found},
-        );
+    var dir_files: DirFiles = .{ .io = io, .dir = dir };
+    if (try Control.load(diag, dir_files.files()) == null) {
+        const failure = diag.fail(.io_error, "\"{s}\" is not a digres data directory", .{path});
+        diag.setHint("Create one with \"digres init\".", .{});
+        return failure;
     }
     return dir;
 }
@@ -196,8 +183,4 @@ test "a data directory has one owner at a time" {
     try std.testing.expectEqual(posix.system.getpid(), try runningPid(io, &diag, path));
     owned.release(io);
     try std.testing.expectEqual(null, try runningPid(io, &diag, path));
-
-    try tmp.dir.writeFile(io, .{ .sub_path = version_file, .data = "99\n" });
-    try std.testing.expectError(error.SqlError, own(io, &diag, path));
-    try std.testing.expectEqualStrings("0A000", diag.report.?.state.code());
 }
