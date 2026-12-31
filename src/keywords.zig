@@ -35,8 +35,8 @@ const unreserved =
     \\range read reassign recursive ref referencing refresh reindex relative release rename
     \\repeatable replace replica reset restart restrict return returns revoke role rollback rollup
     \\routine routines rows rule savepoint scalar schema schemas scroll search second security
-    \\sequence sequences serializable server session set sets share show simple skip snapshot sql
-    \\stable standalone start statement statistics stdin stdout storage stored strict string strip
+    \\sequence sequences serializable server session set sets share show simple skip snapshot source
+    \\sql stable standalone start statement statistics stdin stdout storage stored strict string strip
     \\subscription support sysid system tables tablespace target temp template temporary text ties
     \\transaction transform trigger truncate trusted type types uescape unbounded uncommitted
     \\unconditional unencrypted unknown unlisten unlogged until update vacuum valid validate
