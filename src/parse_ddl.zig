@@ -610,16 +610,18 @@ fn drop(p: *Parser) Error!Kind {
     }) };
 }
 
-fn tableName(p: *Parser) Error!ast.Name {
-    if (try p.isWord("only")) return p.unsupported("ONLY");
+pub fn tableTarget(p: *Parser) Error!ast.TableTarget {
+    const only = try p.acceptWord("only");
+    const has_paren = only and try p.accept(.left_paren);
     const name = try p.qualifiedName();
-    _ = try p.acceptOperator("*");
-    return name;
+    if (has_paren) try p.expect(.right_paren);
+    if (!only) _ = try p.acceptOperator("*");
+    return .{ .name = name, .only = only };
 }
 
 fn truncate(p: *Parser) Error!Kind {
     _ = try p.acceptWord("table");
-    const tables = try p.list(ast.Name, tableName);
+    const tables = try p.list(ast.TableTarget, tableTarget);
     const restart = try p.acceptWords(&.{ "restart", "identity" });
     if (!restart) _ = try p.acceptWords(&.{ "continue", "identity" });
     return .{ .truncate = try p.create(ast.Truncate, .{

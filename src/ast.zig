@@ -610,8 +610,11 @@ pub const AlterTable = struct {
     };
 };
 
+/// A table with ONLY for itself without the tables that inherit from it.
+pub const TableTarget = struct { name: Name, only: bool };
+
 pub const Truncate = struct {
-    tables: []const Name,
+    tables: []const TableTarget,
     restart_identity: bool = false,
     behavior: Behavior = .restrict,
 };
@@ -670,7 +673,7 @@ pub const Vacuum = struct {
 };
 
 pub const LockTable = struct {
-    tables: []const Name,
+    tables: []const TableTarget,
     mode: []const u8,
     nowait: bool,
 };

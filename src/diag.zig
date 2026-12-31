@@ -60,11 +60,7 @@ pub const SqlState = enum {
     admin_shutdown,
     idle_session_timeout,
     io_error,
-    debug,
-    err,
     config_file_error,
-    fatal,
-    panic,
     internal_error,
     data_corrupted,
 
@@ -96,11 +92,7 @@ pub const SqlState = enum {
             .admin_shutdown => "57P01",
             .idle_session_timeout => "57P05",
             .io_error => "58030",
-            .debug => "DEBUG",
-            .err => "ERROR",
             .config_file_error => "F0000",
-            .fatal => "FATAL",
-            .panic => "PANIC",
             .internal_error => "XX000",
             .data_corrupted => "XX001",
         };
@@ -219,9 +211,13 @@ test "running out of memory while reporting still gives a report" {
     try std.testing.expectEqual(SqlState.out_of_memory, d.report.?.state);
 }
 
-test "codes are unique" {
+test "codes are well formed and unique" {
     const states = std.enums.values(SqlState);
     for (states, 0..) |a, i| {
+        for (a.code()) |c| try std.testing.expect(std.ascii.isDigit(c) or std.ascii.isUpper(c));
+        // Every class but the internal ones starts with a digit.
+        try std.testing.expect(std.ascii.isDigit(a.code()[0]) or std.mem.indexOfScalar(u8, "FHPX", a.code()[0]) != null);
+        try std.testing.expect(std.ascii.isDigit(a.code()[4]) or a.code()[0] != 'F');
         for (states[i + 1 ..]) |b| try std.testing.expect(!std.mem.eql(u8, a.code(), b.code()));
     }
 }

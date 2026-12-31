@@ -250,6 +250,8 @@ const accepted = [_][]const u8{
     "drop sequence s",
     "truncate t",
     "truncate table a, b restart identity cascade",
+    "truncate only a, only (s.b), c *",
+    "lock table only a, b in share mode",
     "comment on table t is 'x'",
     "comment on column t.a is null",
     "alter table t add a int not null",

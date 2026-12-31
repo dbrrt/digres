@@ -379,7 +379,7 @@ fn vacuumTable(p: *Parser) Error!VacuumTable {
 
 fn lock(p: *Parser) Error!Kind {
     _ = try p.acceptWord("table");
-    const tables = try p.list(ast.Name, Parser.qualifiedName);
+    const tables = try p.list(ast.TableTarget, parse_ddl.tableTarget);
     var mode: []const u8 = "access exclusive";
     if (try p.acceptWord("in")) {
         const modes = [_][]const []const u8{
