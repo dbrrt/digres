@@ -1,0 +1,187 @@
+//! Errors and notices as PostgreSQL clients see them.
+//!
+//! Zig errors carry no data, so a failing function records a `Report` in the session's
+//! `Diagnostics` and returns `error.SqlError`. The top level turns the report into a reply.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const Error = error{SqlError};
+
+pub const Severity = enum {
+    debug,
+    log,
+    info,
+    notice,
+    warning,
+    err,
+    fatal,
+    panic,
+
+    pub fn text(severity: Severity) []const u8 {
+        return switch (severity) {
+            .debug => "DEBUG",
+            .log => "LOG",
+            .info => "INFO",
+            .notice => "NOTICE",
+            .warning => "WARNING",
+            .err => "ERROR",
+            .fatal => "FATAL",
+            .panic => "PANIC",
+        };
+    }
+};
+
+/// Condition names from the PostgreSQL error code table. Add codes when they are first used.
+pub const SqlState = enum {
+    successful_completion,
+    feature_not_supported,
+    invalid_parameter_value,
+    invalid_password,
+    syntax_error,
+    undefined_object,
+    out_of_memory,
+    configuration_limit_exceeded,
+    cant_change_runtime_param,
+    config_file_error,
+    io_error,
+    internal_error,
+    data_corrupted,
+
+    pub fn code(state: SqlState) *const [5]u8 {
+        return switch (state) {
+            .successful_completion => "00000",
+            .feature_not_supported => "0A000",
+            .invalid_parameter_value => "22023",
+            .invalid_password => "28P01",
+            .syntax_error => "42601",
+            .undefined_object => "42704",
+            .out_of_memory => "53200",
+            .configuration_limit_exceeded => "53400",
+            .cant_change_runtime_param => "55P02",
+            .config_file_error => "F0000",
+            .io_error => "58030",
+            .internal_error => "XX000",
+            .data_corrupted => "XX001",
+        };
+    }
+};
+
+pub const Report = struct {
+    severity: Severity,
+    state: SqlState,
+    message: []const u8,
+    detail: ?[]const u8 = null,
+    hint: ?[]const u8 = null,
+    /// Position in the query text in characters, starting at 1.
+    position: ?u32 = null,
+};
+
+pub const Diagnostics = struct {
+    arena: std.heap.ArenaAllocator,
+    report: ?Report = null,
+
+    pub fn init(gpa: Allocator) Diagnostics {
+        return .{ .arena = .init(gpa) };
+    }
+
+    pub fn deinit(d: *Diagnostics) void {
+        d.arena.deinit();
+        d.* = undefined;
+    }
+
+    pub fn clear(d: *Diagnostics) void {
+        d.report = null;
+        _ = d.arena.reset(.retain_capacity);
+    }
+
+    /// Records an error, replacing any earlier one, and returns the error to propagate.
+    pub fn fail(d: *Diagnostics, state: SqlState, comptime fmt: []const u8, args: anytype) Error {
+        d.clear();
+        d.report = if (d.print(fmt, args)) |message|
+            .{ .severity = .err, .state = state, .message = message }
+        else
+            .{ .severity = .err, .state = .out_of_memory, .message = "out of memory" };
+        return error.SqlError;
+    }
+
+    pub fn failAt(
+        d: *Diagnostics,
+        state: SqlState,
+        position: u32,
+        comptime fmt: []const u8,
+        args: anytype,
+    ) Error {
+        const err = d.fail(state, fmt, args);
+        d.report.?.position = position;
+        return err;
+    }
+
+    /// Adds detail to the recorded error. Dropped if memory is exhausted.
+    pub fn setDetail(d: *Diagnostics, comptime fmt: []const u8, args: anytype) void {
+        d.report.?.detail = d.print(fmt, args);
+    }
+
+    /// Adds a hint to the recorded error. Dropped if memory is exhausted.
+    pub fn setHint(d: *Diagnostics, comptime fmt: []const u8, args: anytype) void {
+        d.report.?.hint = d.print(fmt, args);
+    }
+
+    pub fn outOfMemory(d: *Diagnostics) Error {
+        d.clear();
+        d.report = .{ .severity = .err, .state = .out_of_memory, .message = "out of memory" };
+        return error.SqlError;
+    }
+
+    fn print(d: *Diagnostics, comptime fmt: []const u8, args: anytype) ?[]const u8 {
+        return std.fmt.allocPrint(d.arena.allocator(), fmt, args) catch null;
+    }
+};
+
+fn failDeep(d: *Diagnostics, depth: usize) Error!void {
+    if (depth > 0) return failDeep(d, depth - 1);
+    const err = d.failAt(.undefined_object, 8, "type \"{s}\" does not exist", .{"foo"});
+    d.setDetail("detail {d}", .{1});
+    d.setHint("hint {d}", .{2});
+    return err;
+}
+
+test "every field survives propagation" {
+    var d: Diagnostics = .init(std.testing.allocator);
+    defer d.deinit();
+    try std.testing.expectError(error.SqlError, failDeep(&d, 5));
+
+    const report = d.report.?;
+    try std.testing.expectEqual(Severity.err, report.severity);
+    try std.testing.expectEqualStrings("42704", report.state.code());
+    try std.testing.expectEqualStrings("type \"foo\" does not exist", report.message);
+    try std.testing.expectEqualStrings("detail 1", report.detail.?);
+    try std.testing.expectEqualStrings("hint 2", report.hint.?);
+    try std.testing.expectEqual(8, report.position.?);
+
+    d.clear();
+    try std.testing.expectEqual(null, d.report);
+}
+
+test "a new error drops the fields of the old one" {
+    var d: Diagnostics = .init(std.testing.allocator);
+    defer d.deinit();
+    failDeep(&d, 0) catch {};
+    d.fail(.syntax_error, "syntax error", .{}) catch {};
+    try std.testing.expectEqual(null, d.report.?.detail);
+    try std.testing.expectEqual(null, d.report.?.position);
+}
+
+test "running out of memory while reporting still gives a report" {
+    var d: Diagnostics = .init(std.testing.failing_allocator);
+    defer d.deinit();
+    d.fail(.syntax_error, "syntax error at {s}", .{"x"}) catch {};
+    try std.testing.expectEqual(SqlState.out_of_memory, d.report.?.state);
+}
+
+test "codes are unique" {
+    const states = std.enums.values(SqlState);
+    for (states, 0..) |a, i| {
+        for (states[i + 1 ..]) |b| try std.testing.expect(!std.mem.eql(u8, a.code(), b.code()));
+    }
+}
