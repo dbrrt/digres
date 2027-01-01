@@ -13,7 +13,6 @@ const Diagnostics = @import("diag.zig").Diagnostics;
 const Report = @import("diag.zig").Report;
 const SqlError = @import("diag.zig").Error;
 const SqlState = @import("diag.zig").SqlState;
-const fixed_select = @import("fixed_select.zig");
 const keywords = @import("keywords.zig");
 const lifecycle = @import("lifecycle.zig");
 const SessionLogger = @import("log.zig").SessionLogger;
@@ -24,6 +23,7 @@ const Peer = @import("registry.zig").Peer;
 const scram = @import("scram.zig");
 const Server = @import("server.zig").Server;
 const SessionSettings = @import("session_settings.zig").SessionSettings;
+const statement_mod = @import("statement.zig");
 const transaction_block = @import("transaction_block.zig");
 const TransactionBlock = transaction_block.TransactionBlock;
 
@@ -60,6 +60,8 @@ const Session = struct {
     settings: SessionSettings,
     block: TransactionBlock,
     connection: Connection,
+    /// The open transaction has changed tables.
+    has_table_changes: bool = false,
     user: []const u8 = "",
     stage: enum { start, login, queries } = .start,
     read_buffer: [8 * 1024]u8,
@@ -375,10 +377,12 @@ const Session = struct {
             const report = s.diag.report.?;
             if (report.severity != .err) return err;
             s.logger.log(.debug, "statement failed", .{ .state = report.state, .message = report.message });
+            if (s.block.state == .implicit) try s.warnOfTableChanges();
             s.block.fail();
             try s.client().report(report);
         };
         s.block.endMessage();
+        if (s.block.state == .idle) s.has_table_changes = false;
         s.diag.clear();
     }
 
@@ -399,24 +403,16 @@ const Session = struct {
         // Several statements in one message form a block of their own.
         const is_in_block = has_others or s.block.state == .explicit;
         switch (kind) {
-            .select => |select| {
-                s.block.has_queried = true;
-                const row = try fixed_select.run(&.{
-                    .diag = &s.diag,
-                    .arena = s.memory.query(),
-                    .source = source,
-                    .interrupt = &s.peer.interrupt,
-                    .user = s.user,
-                    .database = database_name,
-                    .process_id = s.peer.key.process_id,
-                }, select);
-                try s.client().rowDescription(row.columns);
-                try s.client().dataRow(row.values);
-                return "SELECT 1";
+            .select, .insert, .update, .delete, .create_table, .drop => {
+                if (kind != .create_table and kind != .drop) s.block.has_queried = true;
+                const tag = try s.runStatement(kind, source);
+                if (kind != .select and is_in_block) s.has_table_changes = true;
+                return tag;
             },
             .transaction => |transaction| {
                 const outcome = try s.block.execute(&s.diag, transaction);
-                if (outcome.warning) |warning| try s.sendWarning(warning);
+                if (outcome.warning) |warning| try s.sendNotice(warning);
+                if (std.mem.eql(u8, outcome.tag, "ROLLBACK")) try s.warnOfTableChanges();
                 return outcome.tag;
             },
             .set => |set| {
@@ -429,7 +425,7 @@ const Session = struct {
                 } else if (is_in_block) {
                     try s.block.setModes(&s.diag, set.modes);
                 } else {
-                    try s.sendWarning(transaction_block.warning(.no_active_sql_transaction, "SET TRANSACTION can only be used in transaction blocks"));
+                    try s.sendNotice(transaction_block.warning(.no_active_sql_transaction, "SET TRANSACTION can only be used in transaction blocks"));
                 }
                 return "SET";
             },
@@ -462,6 +458,47 @@ const Session = struct {
         }
     }
 
+    /// Runs a statement that works with tables, or a query.
+    fn runStatement(s: *Session, kind: ast.Statement.Kind, source: []const u8) Error![]const u8 {
+        const database = s.server.database;
+        var context: statement_mod.Context = .{
+            .io = s.io,
+            .gpa = s.memory.query_limit.allocator(),
+            .rt = .{
+                .diag = &s.diag,
+                .arena = s.memory.query(),
+                .interrupt = &s.peer.interrupt,
+                .catalog = &database.catalog,
+                .user = s.user,
+                .database = database_name,
+                .process_id = s.peer.key.process_id,
+                .extra_float_digits = @intCast(s.settings.getInteger("extra_float_digits")),
+                .escapes_bytea = std.mem.eql(u8, s.settings.getString("bytea_output"), "escape"),
+            },
+            .catalog = &database.catalog,
+            .lock = &database.lock,
+            .search_path = s.settings.getString("search_path"),
+            .is_read_only = s.settings.getBoolean("transaction_read_only"),
+        };
+        return statement_mod.run(&context, StatementClient{ .session = s }, kind, source);
+    }
+
+    const StatementClient = struct {
+        session: *Session,
+
+        pub fn rowDescription(c: StatementClient, columns: []const protocol.Column) statement_mod.Error!void {
+            try c.session.client().rowDescription(columns);
+        }
+
+        pub fn dataRow(c: StatementClient, values: []const ?[]const u8) statement_mod.Error!void {
+            try c.session.client().dataRow(values);
+        }
+
+        pub fn report(c: StatementClient, notice: Report) statement_mod.Error!void {
+            try c.session.sendNotice(notice);
+        }
+    };
+
     /// Only the user that logged in exists, so changing the role can change nothing.
     fn isRole(name: []const u8) bool {
         return std.ascii.eqlIgnoreCase(name, "role") or std.ascii.eqlIgnoreCase(name, "session_authorization");
@@ -476,7 +513,7 @@ const Session = struct {
         }
         const text = if (set.values) |values| try s.joinValues(set.name, values) else null;
         if (set.scope == .local and !is_in_block) {
-            return s.sendWarning(transaction_block.warning(.no_active_sql_transaction, "SET LOCAL can only be used in transaction blocks"));
+            return s.sendNotice(transaction_block.warning(.no_active_sql_transaction, "SET LOCAL can only be used in transaction blocks"));
         }
         try s.settings.set(&s.diag, set.name, text, if (set.scope == .local) .local else .session, s.block.depth());
     }
@@ -516,8 +553,18 @@ const Session = struct {
         return .{ .name = name, .type_id = text_type.id, .type_len = text_type.len };
     }
 
-    fn sendWarning(s: *Session, warning: Report) Error!void {
-        if (!std.mem.eql(u8, s.settings.getString("client_min_messages"), "error")) try s.client().report(warning);
+    /// A warning or a notice, if the client wants it.
+    fn sendNotice(s: *Session, notice: Report) statement_mod.Error!void {
+        const min_level = s.settings.getString("client_min_messages");
+        if (std.mem.eql(u8, min_level, "error")) return;
+        if (notice.severity == .notice and std.mem.eql(u8, min_level, "warning")) return;
+        try s.client().report(notice);
+    }
+
+    /// Until transactions cover tables, the user must know that a rollback does not.
+    fn warnOfTableChanges(s: *Session) statement_mod.Error!void {
+        if (!s.has_table_changes) return;
+        try s.sendNotice(transaction_block.warning(.feature_not_supported, "changes to tables are not rolled back yet"));
     }
 };
 

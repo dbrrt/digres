@@ -7,6 +7,7 @@ const testing = std.testing;
 const access = @import("access.zig");
 const Config = @import("config.zig").Config;
 const credentials = @import("credentials.zig");
+const Database = @import("database.zig").Database;
 const Diagnostics = @import("diag.zig").Diagnostics;
 const Logger = @import("log.zig").Logger;
 const Server = @import("server.zig").Server;
@@ -20,6 +21,7 @@ const Fixture = struct {
     diag: Diagnostics,
     log_writer: Io.Writer.Discarding,
     logger: Logger,
+    database: Database,
     server: Server,
     is_running: bool,
     path_buffer: [std.fs.max_path_bytes]u8,
@@ -40,7 +42,23 @@ const Fixture = struct {
         for (settings) |setting| try f.config.set(&f.diag, setting[0], setting[1], .flag);
         const suffix = try std.fmt.bufPrint(f.path_buffer[directory.len..], "/.s.PGSQL.{d}", .{f.config.getInteger("port")});
         f.path = f.path_buffer[0 .. directory.len + suffix.len];
+        try Database.create(io, testing.allocator, &f.diag, f.tmp.dir);
+        try f.openDatabase();
+        errdefer f.database.close();
         try f.server.start(&f.diag, f.options(access_rules));
+        f.is_running = true;
+    }
+
+    fn openDatabase(f: *Fixture) !void {
+        try f.database.open(io, testing.allocator, &f.diag, f.tmp.dir, 1 << 20);
+    }
+
+    fn restart(f: *Fixture) !void {
+        f.stop();
+        try f.database.flush(&f.diag);
+        f.database.close();
+        try f.openDatabase();
+        try f.server.start(&f.diag, f.options(access.default_file));
         f.is_running = true;
     }
 
@@ -51,6 +69,7 @@ const Fixture = struct {
             .config = &f.config,
             .logger = &f.logger,
             .dir = f.tmp.dir,
+            .database = &f.database,
             .access_rules = access_rules,
         };
     }
@@ -62,6 +81,7 @@ const Fixture = struct {
 
     fn deinit(f: *Fixture) void {
         if (f.is_running) f.stop();
+        f.database.close();
         f.diag.deinit();
         f.config.deinit();
         f.tmp.cleanup();
@@ -235,7 +255,7 @@ test "queries, errors and settings" {
     try c.expect("ERROR 25P02 E", "SELECT 1");
     try c.expect("ROLLBACK; I", "COMMIT");
     try c.expect("DISCARD ALL; [t] I", "DISCARD ALL");
-    try c.expect("ERROR 0A000 I", "CREATE TABLE t (a int)");
+    try c.expect("ERROR 0A000 I", "CREATE VIEW v AS SELECT 1");
 
     // Messages of the extended protocol are skipped up to Sync.
     try c.send('P', "\x00SELECT 1\x00\x00\x00");
@@ -246,6 +266,34 @@ test "queries, errors and settings" {
     try c.expect("1 SELECT 1; I", "SELECT 1");
     try c.send('?', "");
     try testing.expectEqualStrings("FATAL 08P01 closed", try c.reply());
+}
+
+test "tables survive a clean restart" {
+    var f: Fixture = undefined;
+    try f.init(access.default_file, &.{});
+    defer f.deinit();
+    {
+        var c: Client = undefined;
+        try f.login(&c);
+        defer c.close();
+        try c.expect("CREATE TABLE; INSERT 0 2; I", "CREATE TABLE t (a int, b text); INSERT INTO t VALUES (1, 'x'), (2, NULL)");
+        try c.expect("CREATE TABLE; DROP TABLE; I", "CREATE TABLE gone (a int); DROP TABLE gone");
+        try c.expect("NOTICE 00000 DROP TABLE; I", "DROP TABLE IF EXISTS gone");
+        try c.expect("SET; DROP TABLE; RESET; I", "SET client_min_messages = warning; DROP TABLE IF EXISTS gone; RESET client_min_messages");
+        try c.expect("BEGIN; ERROR 25006 E", "BEGIN READ ONLY; INSERT INTO t VALUES (3)");
+        try c.expect("ROLLBACK; I", "ROLLBACK");
+        // Not what PostgreSQL does, so there is a warning.
+        try c.expect("BEGIN; UPDATE 1; WARNING 0A000 ROLLBACK; I", "BEGIN; UPDATE t SET b = 'y' WHERE a = 1; ROLLBACK");
+        try c.expect("UPDATE 1; WARNING 0A000 ERROR 22012 I", "UPDATE t SET a = 3 WHERE a = 2; SELECT 1 / 0");
+        try c.expect("SET; 1e+20 \\001 SELECT 1; I", "SET bytea_output = escape; SELECT 1e20::float8, '\\x01'::bytea");
+    }
+    try f.restart();
+    var c: Client = undefined;
+    try f.login(&c);
+    defer c.close();
+    try c.expect("1 y 3 null SELECT 2; I", "SELECT * FROM t ORDER BY a");
+    try c.expect("ERROR 42P01 at 15 I", "SELECT * FROM gone");
+    try c.expect("CREATE TABLE; INSERT 0 2; 2 SELECT 1; I", "CREATE TABLE u (a int); INSERT INTO u SELECT a FROM t; SELECT count(*) FROM u");
 }
 
 test "logins that are refused" {

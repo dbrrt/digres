@@ -6,6 +6,7 @@ const Io = std.Io;
 const net = Io.net;
 const posix = std.posix;
 const Config = @import("config.zig").Config;
+const Database = @import("database.zig").Database;
 const Diagnostics = @import("diag.zig").Diagnostics;
 const SqlError = @import("diag.zig").Error;
 const Logger = @import("log.zig").Logger;
@@ -21,6 +22,7 @@ pub const Server = struct {
     logger: *Logger,
     /// The data directory.
     dir: Io.Dir,
+    database: *Database,
     rules: Rules,
     /// Makes logins of unknown users look like those of known ones.
     login_secret: [32]u8,
@@ -42,6 +44,8 @@ pub const Server = struct {
         config: *const Config,
         logger: *Logger,
         dir: Io.Dir,
+        /// Must stay open until after `stop`.
+        database: *Database,
         /// Text of the access rules.
         access_rules: []const u8,
     };
@@ -54,6 +58,7 @@ pub const Server = struct {
             .config = options.config,
             .logger = options.logger,
             .dir = options.dir,
+            .database = options.database,
             .rules = undefined,
             .login_secret = undefined,
             .registry = .{

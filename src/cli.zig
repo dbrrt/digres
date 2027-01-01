@@ -5,6 +5,7 @@ const Io = std.Io;
 const Writer = std.Io.Writer;
 const Allocator = std.mem.Allocator;
 const Config = @import("config.zig").Config;
+const Database = @import("database.zig").Database;
 const Diagnostics = @import("diag.zig").Diagnostics;
 const SqlError = @import("diag.zig").Error;
 const lifecycle = @import("lifecycle.zig");
@@ -121,7 +122,7 @@ fn runCommand(
 ) (SqlError || Writer.Error)!u8 {
     switch (command) {
         .init => {
-            try lifecycle.initDirectory(ctx.io, diag, path);
+            try lifecycle.initDirectory(ctx.io, ctx.gpa, diag, path);
             try ctx.stdout.print("Created data directory \"{s}\".\n", .{path});
         },
         .start => {
@@ -136,6 +137,9 @@ fn runCommand(
             var logger: log.Logger = .{ .io = ctx.io, .writer = ctx.stderr, .min_level = logLevel(config) };
             const access_rules = try owned.readAccessRules(ctx.io, diag, ctx.gpa);
             defer ctx.gpa.free(access_rules);
+            var database: Database = undefined;
+            try database.open(ctx.io, ctx.gpa, diag, owned.dir, @intCast(config.getInteger("shared_buffers")));
+            defer database.close();
             var server: Server = undefined;
             try server.start(diag, .{
                 .io = ctx.io,
@@ -143,6 +147,7 @@ fn runCommand(
                 .config = config,
                 .logger = &logger,
                 .dir = owned.dir,
+                .database = &database,
                 .access_rules = access_rules,
             });
             logger.log(.info, "server started", .{
@@ -154,6 +159,7 @@ fn runCommand(
             lifecycle.waitForStop(ctx.io);
             logger.log(.info, "server is stopping", .{});
             server.stop();
+            try database.flush(diag);
             logger.log(.info, "server stopped", .{});
         },
         .stop => {

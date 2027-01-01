@@ -7,6 +7,7 @@ const posix = std.posix;
 const access = @import("access.zig");
 const Control = @import("control.zig").Control;
 const credentials = @import("credentials.zig");
+const Database = @import("database.zig").Database;
 const DirFiles = @import("files.zig").DirFiles;
 const Diagnostics = @import("diag.zig").Diagnostics;
 const SqlError = @import("diag.zig").Error;
@@ -28,7 +29,7 @@ const default_config =
 
 const poll_interval: Io.Duration = .fromMilliseconds(50);
 
-pub fn initDirectory(io: Io, diag: *Diagnostics, path: []const u8) SqlError!void {
+pub fn initDirectory(io: Io, gpa: Allocator, diag: *Diagnostics, path: []const u8) SqlError!void {
     const dir = Io.Dir.cwd().createDirPathOpen(io, path, .{
         .open_options = .{ .iterate = true },
         .permissions = .fromMode(0o700),
@@ -47,6 +48,7 @@ pub fn initDirectory(io: Io, diag: *Diagnostics, path: []const u8) SqlError!void
         return ioFailure(diag, "write", config_file, err);
     dir.writeFile(io, .{ .sub_path = access_file, .data = access.default_file }) catch |err|
         return ioFailure(diag, "write", access_file, err);
+    try Database.create(io, gpa, diag, dir);
     // The control file is last: a directory without it was not fully created.
     var dir_files: DirFiles = .{ .io = io, .dir = dir };
     try Control.create(io).save(diag, dir_files.files());
@@ -209,8 +211,8 @@ test "a data directory has one owner at a time" {
     const path = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
 
     try std.testing.expectError(error.SqlError, own(io, &diag, path));
-    try initDirectory(io, &diag, path);
-    try std.testing.expectError(error.SqlError, initDirectory(io, &diag, path));
+    try initDirectory(io, std.testing.allocator, &diag, path);
+    try std.testing.expectError(error.SqlError, initDirectory(io, std.testing.allocator, &diag, path));
     try std.testing.expectEqual(null, try runningPid(io, &diag, path));
 
     try setPassword(io, &diag, std.testing.allocator, path, "ann", "secret");
