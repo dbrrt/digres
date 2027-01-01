@@ -45,7 +45,7 @@ fn typeOf(oid: u32, comptime T: type, comptime name: []const u8) value.Type {
     };
 }
 
-fn parse(comptime T: type, text: []const u8) error{ InvalidCharacter, Overflow }!T {
+pub fn parse(comptime T: type, text: []const u8) error{ InvalidCharacter, Overflow }!T {
     const word = value.trim(text);
     // Zig would take underscores.
     if (std.mem.indexOfScalar(u8, word, '_') != null) return error.InvalidCharacter;

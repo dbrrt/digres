@@ -17,7 +17,9 @@ sources="^(bool$comparison|bool_int4|int4_bool|booltext\
 |(text|bytea)cat|textlen|bpcharlen|(text|bpchar|bytea)octetlen|lower|upper|text_substr|text_substr_no_len|rtrim1\
 |name_text|name_bpchar|text_name|bpchar_name|varchar|bpchar|char_text|char_bpchar|text_char|chartoi4|i4tochar\
 |btcharcmp|bttextcmp|btnamecmp|btnametextcmp|bttextnamecmp|byteacmp|bpcharcmp|(text|bpchar)_(larger|smaller)\
-|(bytea|name|bpchar|char)$comparison|text(eq|ne)|text_(lt|le|gt|ge)|name${comparison}text|text${comparison}name)\$"
+|(bytea|name|bpchar|char)$comparison\
+|numeric(_(add|sub|mul|div|mod|div_trunc|uminus|uplus|abs|sign|scale|round|trunc|ceil|floor|larger|smaller|cmp|$comparison|int[248]|float[48]))?|(int[248]|float[48])_numeric\
+|text(eq|ne)|text_(lt|le|gt|ge)|name${comparison}text|text${comparison}name)\$"
 
 $psql "$@" -c "
 set client_min_messages = error;
@@ -40,6 +42,8 @@ insert into samples values
   '{0,-0.5,2.5,16777216,1e38,1e-40,NaN,-Infinity}'),
 ('float8', '{1e309,1e-400,4.9e-324,0.1,0.30000000000000004,100000,1e14,1e15,1e16,123456789012345678,0.0001,0.00001,NaN,inf,-Infinity,1e22,1e23,1.7976931348623157e308,-0,.5,x,0x1p3,1e-7}',
   '{0,-1.5,0.5,2,100,2147483647.5,9223372036854775807,1e308,1e-308,NaN,Infinity,-Infinity}'),
+('numeric', '{\" 12 \",1.50,-0.00,.5,5.,.,\"\",1e-5,1.10e2,1e,1e5x,0x1F,0xffffffffffffffffffff,-0b101,0x,0x_1,1__0,1_0.5_5,1_.5,NaN,-NaN,inf,-Infinity,1e140000,1e-17000,0e99999999,1e99999999999,123456789012345678901234567890.123456789,0.00001234,10000,99999999}',
+  '{0,0.00,-1.5,2.5,7e-5,3,12345678901234567890.123456789,-99999999.99995,9999999999999999,1e30,NaN,Infinity,-Infinity}'),
 ('text', '{\"\",\" a \",é}', '{\"\",abc,\"aBc \",\"éÉz\",b}'),
 ('varchar', '{\"\",\" a \"}', '{\"\",abcd,\"ab   \",\"éÉz\"}'),
 ('bpchar', '{\"\",\" a \"}', '{\"\",abcd,\"ab   \",ab,\"éÉz\"}'),
@@ -55,12 +59,19 @@ create temp table special (source text, arguments text[]);
 insert into special select s, array[a, m::text, e::text] from unnest(array['varchar','bpchar']) s, unnest(array['','abcd','ab   ','éÉz']) a, unnest(array[-1,6,7]) m, unnest(array['t','f']) e;
 insert into special select 'text_substr', array[a, b::text, c::text] from unnest(array['abc','éÉz']) a, unnest(array[-2147483648,-1,0,1,2,4,2147483647]) b, unnest(array[-1,0,1,3,2147483647]) c;
 
+insert into special select 'numeric', array[a, m::text] from unnest(array['0','1.55','-1.55','999.95','12345','0.0012','NaN','Infinity']) a, unnest(array[-1,(3<<16)+1+4,(3<<16)+4,(3<<16)+2046+4,(2<<16)+4+4,(1000<<16)+10+4]) m;
+insert into special select s, array[a, d::text] from unnest(array['numeric_round','numeric_trunc']) s, unnest(array['0','1.55','-1.55','999.95','12345','55555555.55555555','NaN','Infinity']) a, unnest(array[-2147483648,-9,-4,-1,0,1,2,5,2147483647]) d;
+-- Long ones, for the corners of division.
+insert into special select s, array[a::text, b::text] from unnest(array['numeric_div','numeric_mod','numeric_mul','numeric_div_trunc']) s,
+  unnest(array[99990000::numeric,100000000,9999999999999999,10000000000000000,499999999999999999999,123456789123456789123456789]) a,
+  unnest(array[9999::numeric,10000,10001,99999999,5000000000000001,99990000.0001,0.00009999,123456789123456789]) b;
+
 create temp table calls as
   select w.oid, w.proname, w.types, c.arguments from wanted w, lateral (
     select '{}'::text[] as arguments where n = 0
     union all select array[a] from samples s, unnest(s.arguments) a where n = 1 and s.type = types[1]
-    union all select array[a, b] from samples s, unnest(s.arguments) a, samples r, unnest(r.arguments) b where n = 2 and s.type = types[1] and r.type = types[2]
-    union all select s.arguments from special s where n = 3 and s.source = (select prosrc from pg_proc p where p.oid = w.oid)) c;
+    union all select array[a, b] from samples s, unnest(s.arguments) a, samples r, unnest(r.arguments) b where n = 2 and s.type = types[1] and r.type = types[2] and not (types = '{numeric,int4}')
+    union all select s.arguments from special s where n = array_length(s.arguments, 1) and s.source = (select prosrc from pg_proc p where p.oid = w.oid)) c;
 
 select line from (
   select 1 as part, t.oid::int8 as id, 0 as n, 'T ' || t.oid as line from samples s join pg_type t on t.typname = s.type and t.typnamespace = 11
