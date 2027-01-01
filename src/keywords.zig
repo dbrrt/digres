@@ -90,10 +90,36 @@ pub fn classOf(word: []const u8) ?Class {
     return map.get(word);
 }
 
+/// Writes a name so that SQL reads it back the same, with quotes only when it needs them.
+pub fn writeName(w: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!void {
+    const is_plain = name.len > 0 and !std.ascii.isDigit(name[0]) and name[0] != '$' and for (name) |c| {
+        if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '_' and c != '$') break false;
+    } else true;
+    if (is_plain and (classOf(name) orelse .unreserved) == .unreserved) return w.writeAll(name);
+    try w.writeByte('"');
+    for (name) |c| {
+        if (c == '"') try w.writeByte('"');
+        try w.writeByte(c);
+    }
+    try w.writeByte('"');
+}
+
 test "classes" {
     try std.testing.expectEqual(Class.reserved, classOf("select"));
     try std.testing.expectEqual(Class.unreserved, classOf("zone"));
     try std.testing.expectEqual(Class.column_name, classOf("between"));
     try std.testing.expectEqual(Class.type_function_name, classOf("left"));
     try std.testing.expectEqual(null, classOf("customer"));
+}
+
+test "names are quoted when they need it" {
+    const cases = [_][2][]const u8{
+        .{ "a_1", "a_1" }, .{ "B c", "\"B c\"" }, .{ "select", "\"select\"" }, .{ "a\"b", "\"a\"\"b\"" }, .{ "1a", "\"1a\"" }, .{ "", "\"\"" },
+    };
+    for (cases) |case| {
+        var buffer: [32]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buffer);
+        try writeName(&w, case[0]);
+        try std.testing.expectEqualStrings(case[1], w.buffered());
+    }
 }

@@ -1,20 +1,25 @@
 //! Creating a data directory, and starting and stopping the server that owns it.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const posix = std.posix;
+const access = @import("access.zig");
 const Control = @import("control.zig").Control;
+const credentials = @import("credentials.zig");
 const DirFiles = @import("files.zig").DirFiles;
 const Diagnostics = @import("diag.zig").Diagnostics;
 const SqlError = @import("diag.zig").Error;
 
 const config_file = "digres.conf";
+const access_file = "digres.access";
 const lock_file = "digres.lock";
 
 const default_config =
     \\# Digres settings. Changes take effect when the server starts.
     \\#listen_address = '127.0.0.1'
     \\#port = 5432
+    \\#unix_socket_directory = '/tmp'
     \\#max_connections = 100
     \\#shared_buffers = 128MB
     \\#log_level = info
@@ -40,6 +45,8 @@ pub fn initDirectory(io: Io, diag: *Diagnostics, path: []const u8) SqlError!void
 
     dir.writeFile(io, .{ .sub_path = config_file, .data = default_config }) catch |err|
         return ioFailure(diag, "write", config_file, err);
+    dir.writeFile(io, .{ .sub_path = access_file, .data = access.default_file }) catch |err|
+        return ioFailure(diag, "write", access_file, err);
     // The control file is last: a directory without it was not fully created.
     var dir_files: DirFiles = .{ .io = io, .dir = dir };
     try Control.create(io).save(diag, dir_files.files());
@@ -57,14 +64,42 @@ pub const Owned = struct {
     }
 
     /// Text of the settings file, or empty if there is none.
-    pub fn readConfig(owned: Owned, io: Io, diag: *Diagnostics, gpa: std.mem.Allocator) SqlError![]const u8 {
-        return owned.dir.readFileAlloc(io, config_file, gpa, .limited(1 << 20)) catch |err| switch (err) {
-            error.FileNotFound => "",
-            error.OutOfMemory => diag.outOfMemory(),
-            else => ioFailure(diag, "read", config_file, err),
-        };
+    pub fn readConfig(owned: Owned, io: Io, diag: *Diagnostics, gpa: Allocator) SqlError![]const u8 {
+        return readText(io, diag, owned.dir, config_file, gpa);
+    }
+
+    /// Text of the access rules. Without the file there are none, so nobody gets in.
+    pub fn readAccessRules(owned: Owned, io: Io, diag: *Diagnostics, gpa: Allocator) SqlError![]const u8 {
+        return readText(io, diag, owned.dir, access_file, gpa);
     }
 };
+
+/// A missing file counts as an empty one.
+pub fn readText(io: Io, diag: *Diagnostics, dir: Io.Dir, name: []const u8, gpa: Allocator) SqlError![]const u8 {
+    return dir.readFileAlloc(io, name, gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => "",
+        error.OutOfMemory => diag.outOfMemory(),
+        else => ioFailure(diag, "read", name, err),
+    };
+}
+
+/// Stores a password, also while a server runs: it reads the file at each login.
+pub fn setPassword(io: Io, diag: *Diagnostics, gpa: Allocator, path: []const u8, user: []const u8, password: []const u8) SqlError!void {
+    const dir = try openDirectory(io, diag, path);
+    defer dir.close(io);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const name = credentials.file_name;
+    const old = try readText(io, diag, dir, name, arena.allocator());
+    const text = try credentials.withPassword(diag, io, arena.allocator(), old, user, password);
+    // Through a rename, so that a login never sees half a file.
+    var file = dir.createFileAtomic(io, name, .{ .permissions = .fromMode(0o600), .replace = true }) catch |err|
+        return ioFailure(diag, "write", name, err);
+    defer file.deinit(io);
+    file.file.writePositionalAll(io, text, 0) catch |err| return ioFailure(diag, "write", name, err);
+    file.file.sync(io) catch |err| return ioFailure(diag, "write", name, err);
+    file.replace(io) catch |err| return ioFailure(diag, "write", name, err);
+}
 
 pub fn own(io: Io, diag: *Diagnostics, path: []const u8) SqlError!Owned {
     const dir = try openDirectory(io, diag, path);
@@ -177,6 +212,11 @@ test "a data directory has one owner at a time" {
     try initDirectory(io, &diag, path);
     try std.testing.expectError(error.SqlError, initDirectory(io, &diag, path));
     try std.testing.expectEqual(null, try runningPid(io, &diag, path));
+
+    try setPassword(io, &diag, std.testing.allocator, path, "ann", "secret");
+    try setPassword(io, &diag, std.testing.allocator, path, "bob", "other");
+    const stat = try tmp.dir.statFile(io, credentials.file_name, .{});
+    try std.testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
 
     const owned = try own(io, &diag, path);
     try std.testing.expectError(error.SqlError, own(io, &diag, path));

@@ -9,6 +9,7 @@ const Diagnostics = @import("diag.zig").Diagnostics;
 const SqlError = @import("diag.zig").Error;
 const lifecycle = @import("lifecycle.zig");
 const log = @import("log.zig");
+const Server = @import("server.zig").Server;
 
 pub const version = @import("build_options").version;
 
@@ -29,21 +30,25 @@ const usage =
     \\  start   run the server until it is stopped
     \\  stop    stop the server on a data directory
     \\  status  tell whether a server is running
+    \\  password -U USER
+    \\          set the password of a user, read from standard input
     \\
     \\Options:
     \\  -D DIRECTORY   data directory
     \\  -c NAME=VALUE  change a setting, for "start" only
+    \\  -U USER        user, for "password" only
     \\  -V, --version  print the version, then exit
     \\  -h, --help     print this help, then exit
     \\
 ;
 
-const Command = enum { init, start, stop, status };
+const Command = enum { init, start, stop, status, password };
 
 /// What the process gives to the command line. The caller flushes both writers.
 pub const Context = struct {
     io: Io,
     gpa: Allocator,
+    stdin: *Io.Reader,
     stdout: *Writer,
     stderr: *Writer,
 };
@@ -75,17 +80,21 @@ pub fn run(ctx: Context, args: []const [:0]const u8) Writer.Error!u8 {
     defer config.deinit();
 
     var directory: ?[]const u8 = null;
+    var user: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 2) {
         const option = args[i];
         const is_directory = std.mem.eql(u8, option, "-D");
         const is_setting = std.mem.eql(u8, option, "-c") and command == .start;
-        if (!is_directory and !is_setting) return unexpectedArgument(ctx, option);
+        const is_user = std.mem.eql(u8, option, "-U") and command == .password;
+        if (!is_directory and !is_setting and !is_user) return unexpectedArgument(ctx, option);
         if (i + 1 == args.len) return usageError(ctx, "option '{s}' needs a value", .{option});
 
         const value = args[i + 1];
         if (is_directory) {
             directory = value;
+        } else if (is_user) {
+            user = value;
         } else {
             const equals = std.mem.indexOfScalar(u8, value, '=') orelse
                 return usageError(ctx, "expected NAME=VALUE, not '{s}'", .{value});
@@ -94,8 +103,9 @@ pub fn run(ctx: Context, args: []const [:0]const u8) Writer.Error!u8 {
         }
     }
     const path = directory orelse return usageError(ctx, "option '-D' is required", .{});
+    if (command == .password and user == null) return usageError(ctx, "option '-U' is required", .{});
 
-    return runCommand(ctx, &diag, &config, command, path) catch |err| switch (err) {
+    return runCommand(ctx, &diag, &config, command, path, user) catch |err| switch (err) {
         error.SqlError => failure(ctx, &diag),
         error.WriteFailed => error.WriteFailed,
     };
@@ -107,6 +117,7 @@ fn runCommand(
     config: *Config,
     command: Command,
     path: []const u8,
+    user: ?[]const u8,
 ) (SqlError || Writer.Error)!u8 {
     switch (command) {
         .init => {
@@ -123,8 +134,26 @@ fn runCommand(
             try config.applyFile(diag, text);
 
             var logger: log.Logger = .{ .io = ctx.io, .writer = ctx.stderr, .min_level = logLevel(config) };
-            logger.log(.info, "server started", .{ .version = version, .directory = path });
+            const access_rules = try owned.readAccessRules(ctx.io, diag, ctx.gpa);
+            defer ctx.gpa.free(access_rules);
+            var server: Server = undefined;
+            try server.start(diag, .{
+                .io = ctx.io,
+                .gpa = ctx.gpa,
+                .config = config,
+                .logger = &logger,
+                .dir = owned.dir,
+                .access_rules = access_rules,
+            });
+            logger.log(.info, "server started", .{
+                .version = version,
+                .directory = path,
+                .address = config.getString("listen_address"),
+                .port = config.getInteger("port"),
+            });
             lifecycle.waitForStop(ctx.io);
+            logger.log(.info, "server is stopping", .{});
+            server.stop();
             logger.log(.info, "server stopped", .{});
         },
         .stop => {
@@ -137,6 +166,15 @@ fn runCommand(
                 return exit_failure;
             };
             try ctx.stdout.print("Server is running with process id {d}.\n", .{pid});
+        },
+        .password => {
+            const line = ctx.stdin.takeDelimiter('\n') catch |err| switch (err) {
+                error.StreamTooLong => return diag.fail(.invalid_parameter_value, "the password is too long", .{}),
+                error.ReadFailed => return diag.fail(.io_error, "could not read the password", .{}),
+            };
+            const password = std.mem.trimEnd(u8, line orelse "", "\r");
+            try lifecycle.setPassword(ctx.io, diag, ctx.gpa, path, user.?, password);
+            try ctx.stdout.print("Password of user \"{s}\" set.\n", .{user.?});
         },
     }
     return exit_ok;
@@ -180,9 +218,11 @@ fn expectRun(
     var stdout: Writer = .fixed(&stdout_buffer);
     var stderr_buffer: [2048]u8 = undefined;
     var stderr: Writer = .fixed(&stderr_buffer);
+    var stdin: Io.Reader = .fixed("");
     const ctx: Context = .{
         .io = std.testing.io,
         .gpa = std.testing.allocator,
+        .stdin = &stdin,
         .stdout = &stdout,
         .stderr = &stderr,
     };
@@ -215,6 +255,7 @@ test "usage errors name the argument" {
     try expectRun(&.{ "init", "-D" }, exit_usage, "", "digres: option '-D' needs a value\n" ++ usage_hint);
     try expectRun(&.{"init"}, exit_usage, "", "digres: option '-D' is required\n" ++ usage_hint);
     try expectRun(&.{ "init", "-c", "a=b" }, exit_usage, "", "digres: unexpected argument '-c'\n" ++ usage_hint);
+    try expectRun(&.{ "password", "-D", "x" }, exit_usage, "", "digres: option '-U' is required\n" ++ usage_hint);
 }
 
 test "a bad setting is a failure" {
