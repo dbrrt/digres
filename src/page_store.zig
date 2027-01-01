@@ -210,7 +210,24 @@ pub const LocalPageStore = struct {
     const directory = "base";
 
     const SegmentId = struct { relation: Relation, number: u32 };
-    const Segment = struct { file: files_mod.File, dirty: bool = false };
+    const Segment = struct {
+        file: files_mod.File,
+        dirty: bool = false,
+        /// Only `setLength` changes it, so there is no need to ask the system each time.
+        len: ?u64 = null,
+
+        fn length(segment: *Segment) Error!u64 {
+            if (segment.len == null) segment.len = segment.file.length() catch |err| return mapError(err);
+            return segment.len.?;
+        }
+
+        fn setLength(segment: *Segment, len: u64) Error!void {
+            segment.len = null;
+            segment.dirty = true;
+            segment.file.setLength(len) catch |err| return mapError(err);
+            segment.len = len;
+        }
+    };
 
     pub fn init(gpa: Allocator, io: Io, files: Files) Error!LocalPageStore {
         return initWithSegments(gpa, io, files, default_segment_blocks);
@@ -340,7 +357,7 @@ pub const LocalPageStore = struct {
                 if (err == error.NotFound and number > 0) return number * l.segment_blocks;
                 return err;
             };
-            const len = segment.file.length() catch |err| return mapError(err);
+            const len = try segment.length();
             const blocks: u32 = @intCast(@min(len / page_size, l.segment_blocks));
             if (blocks < l.segment_blocks) return number * l.segment_blocks + blocks;
         }
@@ -380,8 +397,7 @@ pub const LocalPageStore = struct {
         while (true) : (number += 1) {
             const segment = try l.openSegment(.{ .relation = relation, .number = number }, .if_missing);
             const segment_len = if (number == last) blocks - number * l.segment_blocks else l.segment_blocks;
-            segment.file.setLength(@as(u64, segment_len) * page_size) catch |err| return mapError(err);
-            segment.dirty = true;
+            try segment.setLength(@as(u64, segment_len) * page_size);
             if (number == last) return;
         }
     }
@@ -393,8 +409,7 @@ pub const LocalPageStore = struct {
         const segment = try l.openSegment(.{ .relation = id.relation, .number = number }, .never);
         const offset = @as(u64, id.block % l.segment_blocks) * page_size;
         if (for_write) {
-            const len = segment.file.length() catch |err| return mapError(err);
-            if (offset + page_size > len) return error.NotFound;
+            if (offset + page_size > try segment.length()) return error.NotFound;
             segment.dirty = true;
         }
         return .{ segment.file, offset };
