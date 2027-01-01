@@ -71,7 +71,7 @@ pub fn run(ctx: Context, args: []const [:0]const u8) Writer.Error!u8 {
 
     var diag: Diagnostics = .init(ctx.gpa);
     defer diag.deinit();
-    var config: Config = .init(ctx.gpa);
+    var config: Config = .init(ctx.io, ctx.gpa);
     defer config.deinit();
 
     var directory: ?[]const u8 = null;

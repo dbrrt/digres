@@ -14,6 +14,7 @@ pub const encoding = @import("encoding.zig");
 pub const files = @import("files.zig");
 pub const free_space = @import("free_space.zig");
 pub const heap = @import("heap.zig");
+pub const interrupt = @import("interrupt.zig");
 pub const keywords = @import("keywords.zig");
 pub const lexer = @import("lexer.zig");
 pub const lifecycle = @import("lifecycle.zig");
@@ -30,7 +31,10 @@ pub const parser = @import("parser.zig");
 pub const parser_test = @import("parser_test.zig");
 pub const protocol = @import("protocol.zig");
 pub const scram = @import("scram.zig");
+pub const session_settings = @import("session_settings.zig");
+pub const setting_checks = @import("setting_checks.zig");
 pub const sim = @import("sim.zig");
+pub const transaction_block = @import("transaction_block.zig");
 pub const tuple = @import("tuple.zig");
 
 test {
