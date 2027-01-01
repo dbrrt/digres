@@ -1,0 +1,432 @@
+select a + 1, a + 1.5, a + c, a + d, b || a, '1' + 1, 'a' || 'b', a = '1', a::text, v, v || 'x', c * 2, -a from t
+= ?column? integer, ?column? numeric, ?column? numeric, ?column? double precision, ?column? text, ?column? integer, ?column? text, ?column? boolean, a text, v character varying(5), ?column? text, ?column? numeric, ?column? integer
+select a || a from t
+! 42883 10 operator does not exist: integer || integer | No operator matches the given name and argument types. You might need to add explicit type casts.
+select b like 'a%' from t
+= ?column? boolean
+select 1 || b, b || e, c || 'x'::text from t
+= ?column? text, ?column? text, ?column? text
+select not e, a between 1 and 2.5, a in (1, 2, 3.5), e is true, a is null, a is distinct from 1.5, a % 2, 'a' < 'b', e < true from t
+= ?column? boolean, ?column? boolean, ?column? boolean, ?column? boolean, ?column? boolean, ?column? boolean, ?column? integer, ?column? boolean, ?column? boolean
+select a in (1, 'x') from t
+! 22P02 17 invalid input syntax for type integer: "x"
+select case when e then 1 else 2.5 end, case when e then 'x' end, case a when 1 then b end, coalesce(a, 1.5), coalesce(null, null), nullif(a, 2.5), greatest(a, d) from t
+= case numeric, case text, case text, coalesce numeric, coalesce text, nullif numeric, greatest double precision
+select case when a then 1 end from t
+! 42804 18 argument of CASE/WHEN must be type boolean, not type integer
+select case when e then 1 else b end from t
+! 42804 25 CASE types text and integer cannot be matched
+select case when true then 1 else 'x'::text end
+! 42804 28 CASE types text and integer cannot be matched
+select case 1 when true then 1 end
+! 42883 15 operator does not exist: integer = boolean | No operator matches the given name and argument types. You might need to add explicit type casts.
+select coalesce(a, b) from t
+! 42804 20 COALESCE types integer and text cannot be matched
+select coalesce(1, 'x')
+! 22P02 20 invalid input syntax for type integer: "x"
+select coalesce(1, true)
+! 42804 20 COALESCE types integer and boolean cannot be matched
+select greatest(1, 'x'::text)
+! 42804 20 GREATEST types integer and text cannot be matched
+select a is true from t
+! 42804 8 argument of IS TRUE must be type boolean, not type integer
+select e is distinct from a from t
+! 42883 10 operator does not exist: boolean = integer | No operator matches the given name and argument types. You might need to add explicit type casts.
+select a and e from t
+! 42804 8 argument of AND must be type boolean, not type integer
+select not a from t
+! 42804 12 argument of NOT must be type boolean, not type integer
+select 1 and true
+! 42804 8 argument of AND must be type boolean, not type integer
+select foo(1)
+! 42883 8 function foo(integer) does not exist | No function matches the given name and argument types. You might need to add explicit type casts.
+select foo(a, 'x', b) from t
+! 42883 8 function foo(integer, unknown, text) does not exist | No function matches the given name and argument types. You might need to add explicit type casts.
+select abs('a')
+! 22P02 12 invalid input syntax for type double precision: "a"
+select abs(-1.5), abs(a), lower(v), length(b), lower('x'::varchar) from t
+= abs numeric, abs integer, lower text, length integer, lower text
+select a + 'x' from t
+! 22P02 12 invalid input syntax for type integer: "x"
+select b + 1 from t
+! 42883 10 operator does not exist: text + integer | No operator matches the given name and argument types. You might need to add explicit type casts.
+select a = b from t
+! 42883 10 operator does not exist: integer = text | No operator matches the given name and argument types. You might need to add explicit type casts.
+select row(1) + 2
+! 42883 15 operator does not exist: record + integer | No operator matches the given name and argument types. You might need to add explicit type casts.
+select nope from t
+! 42703 8 column "nope" does not exist
+select x.a from t
+! 42P01 8 missing FROM-clause entry for table "x"
+select a::foo from t
+! 42704 11 type "foo" does not exist
+select e::numeric from t
+! 42846 9 cannot cast type boolean to numeric
+select 1/0, 9999999999, 99999999999999999999, 1.50, 1e3, null + 1
+= ?column? integer, ?column? bigint, ?column? numeric, ?column? numeric, ?column? numeric, ?column? integer
+select lower('a', 'b')
+! 42883 8 function lower(unknown, unknown) does not exist | No function matches the given name and argument types. You might need to add explicit type casts.
+select 'x'::int
+! 22P02 8 invalid input syntax for type integer: "x"
+select 1::text::boolean::int + 'x'
+! 22P02 32 invalid input syntax for type integer: "x"
+select 'abc'::varchar(2), c::numeric(3,1), c::numeric(4), a::bool, d::int, c, '1'::char(3), v::varchar, v::varchar(5), v::text from t
+= varchar character varying(2), c numeric(3,1), c numeric(4,0), a boolean, d integer, c numeric(5,2), bpchar character(3), v character varying, v character varying(5), v text
+select true, null, 'x', 1, t.b, count(*), coalesce(1,2), nullif(1,2), greatest(1,2), least(1,2) from t group by t.b
+= ?column? boolean, ?column? text, ?column? text, ?column? integer, b text, count bigint, coalesce integer, nullif integer, greatest integer, least integer
+select 1::int, a::int, lower('x')::varchar(3), 1::int8::text from t
+= int4 integer, a integer, lower character varying(3), text text
+select case when true then 1 end, case when true then 1 else a end, case when true then 1 else 2::int8 end from t
+= case integer, a integer, case bigint
+select current_user, current_catalog, session_user, current_schema, 'a' collate "C", b collate "C" from t
+= current_user name, current_catalog name, session_user name, current_schema name, ?column? text, b text
+select 1+1, -a, a is null, '5'::int::text, pg_catalog.lower('x'), a as "Q r" from t
+= ?column? integer, ?column? integer, ?column? boolean, text text, lower text, Q r integer
+select 'a' + 'b'
+! 42725 12 operator is not unique: unknown + unknown | Could not choose a best candidate operator. You might need to add explicit type casts.
+select 1 in ('a'::text)
+! 42883 10 operator does not exist: integer = text | No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1::boolean::numeric
+! 42846 18 cannot cast type boolean to numeric
+select 1 is true
+! 42804 8 argument of IS TRUE must be type boolean, not type integer
+select default
+! 42601 8 DEFAULT is not allowed in this context
+select lower(distinct 'a')
+! 42809 8 DISTINCT specified, but lower is not an aggregate function
+select lower(*)
+! 42883 8 function lower() does not exist | No function matches the given name and argument types. You might need to add explicit type casts.
+select nope.lower('A')
+! 3F000 8 schema "nope" does not exist
+select min(true)
+! 42883 8 function min(boolean) does not exist | No function matches the given name and argument types. You might need to add explicit type casts.
+select sum('1')
+! 42725 8 function sum(unknown) is not unique | Could not choose a best candidate function. You might need to add explicit type casts.
+select sum(1, 2)
+! 42883 8 function sum(integer, integer) does not exist | No function matches the given name and argument types. You might need to add explicit type casts.
+select * from t
+= a integer, b text, c numeric(5,2), d double precision, e boolean, v character varying(5)
+select t.*, a from t
+= a integer, b text, c numeric(5,2), d double precision, e boolean, v character varying(5), a integer
+select * from t x
+= a integer, b text, c numeric(5,2), d double precision, e boolean, v character varying(5)
+select * from t x(p, q)
+= p integer, q text, c numeric(5,2), d double precision, e boolean, v character varying(5)
+select p, c from t x(p, q)
+= p integer, c numeric(5,2)
+select * from t x(c,d,e,f,g,h,i)
+! 42P10 0 table "x" has 6 columns available but 7 columns specified
+select x.* from t
+! 42P01 8 missing FROM-clause entry for table "x"
+select *
+! 42601 8 SELECT * with no tables specified is not valid
+select t.a from t x
+! 42P01 8 invalid reference to FROM-clause entry for table "t" | Perhaps you meant to reference the table alias "x".
+select c.a from t
+! 42P01 8 missing FROM-clause entry for table "c"
+select t.nope from t
+! 42703 8 column t.nope does not exist
+select a from t, t
+! 42712 0 table name "t" specified more than once
+select a from t, t x
+! 42702 8 column reference "a" is ambiguous
+select a from t, nope
+! 42P01 18 relation "nope" does not exist
+select * from nope.t
+! 42P01 15 relation "nope.t" does not exist
+select * from other.public.t
+! 0A000 15 cross-database references are not implemented: "other.public.t"
+select public.t.a from t
+= a integer
+select public.x.a from t x
+! 42P01 8 invalid reference to FROM-clause entry for table "x" | There is an entry for table "x", but it cannot be referenced from this part of the query.
+select nope.t.a from t
+! 42P01 8 invalid reference to FROM-clause entry for table "t" | There is an entry for table "t", but it cannot be referenced from this part of the query.
+select t.a, u.a, u.v from t join t u on t.a = u.a
+= a integer, a integer, v character varying(5)
+select * from t cross join t u
+= a integer, b text, c numeric(5,2), d double precision, e boolean, v character varying(5), a integer, b text, c numeric(5,2), d double precision, e boolean, v character varying(5)
+select x.a from t x join t y on x.a = z.a
+! 42P01 39 missing FROM-clause entry for table "z"
+select * from t join t u on a = 1
+! 42702 29 column reference "a" is ambiguous
+select * from t, t u join t v on t.a = v.a
+! 42P01 34 invalid reference to FROM-clause entry for table "t" | There is an entry for table "t", but it cannot be referenced from this part of the query.
+select * from t join t u on t.a
+! 42804 29 argument of JOIN/ON must be type boolean, not type integer
+select u.a from t, t u join t v on u.a = v.a and v.b = 'x' where t.a = 1
+= a integer
+select a from t where b
+! 42804 23 argument of WHERE must be type boolean, not type text
+select a from t where count(*) > 1
+! 42803 23 aggregate functions are not allowed in WHERE
+select a from t where b = 1
+! 42883 25 operator does not exist: text = integer | No operator matches the given name and argument types. You might need to add explicit type casts.
+select a, count(*) from t
+! 42803 8 column "t.a" must appear in the GROUP BY clause or be used in an aggregate function
+select count(count(*)) from t
+! 42803 14 aggregate function calls cannot be nested
+select count(*) + a from t
+! 42803 19 column "t.a" must appear in the GROUP BY clause or be used in an aggregate function
+select b from t group by a
+! 42803 8 column "t.b" must appear in the GROUP BY clause or be used in an aggregate function
+select b as a, count(*) from t group by a
+! 42803 8 column "t.b" must appear in the GROUP BY clause or be used in an aggregate function
+select a from t having true
+! 42803 8 column "t.a" must appear in the GROUP BY clause or be used in an aggregate function
+select a from t group by a, a order by a
+= a integer
+select a + 1 from t group by a + 1
+= ?column? integer
+select a + 1, a + 2 from t group by a + 1
+! 42803 15 column "t.a" must appear in the GROUP BY clause or be used in an aggregate function
+select a+1 as a, b as a from t group by a
+! 42803 18 column "t.b" must appear in the GROUP BY clause or be used in an aggregate function
+select a x, b x from t group by x
+! 42702 33 GROUP BY "x" is ambiguous
+select a x, a x from t group by x
+= x integer, x integer
+select a + 1 x from t group by x
+= x integer
+select a + 1 x, x + 1 from t group by 1
+! 42703 17 column "x" does not exist
+select a from t group by 2
+! 42P10 26 GROUP BY position 2 is not in select list
+select a from t group by 'x'
+! 42601 26 non-integer constant in GROUP BY
+select count(*) from t group by 1
+! 42803 8 aggregate functions are not allowed in GROUP BY
+select count(*) from t having count(*) > 1
+= count bigint
+select count(*) from t having b = 'x'
+! 42803 31 column "t.b" must appear in the GROUP BY clause or be used in an aggregate function
+select count(*) from t having count(*)
+! 42804 31 argument of HAVING must be type boolean, not type bigint
+select count(*) from t order by a
+! 42803 33 column "t.a" must appear in the GROUP BY clause or be used in an aggregate function
+select count(*) from t group by a order by a, sum(a)
+= count bigint
+select a from t order by a+1, count(*)
+! 42803 8 column "t.a" must appear in the GROUP BY clause or be used in an aggregate function
+select sum(a), avg(a), min(b), max(a), count(distinct b), sum(c), avg(d), sum(d), avg(c), sum(a::int8), sum(d::float4), min(c) from t
+= sum bigint, avg numeric, min text, max integer, count bigint, sum numeric, avg double precision, sum double precision, avg numeric, sum numeric, sum real, min numeric
+select count(*) filter (where a) from t
+! 42804 31 argument of FILTER must be type boolean, not type integer
+select count(*) filter (where e) from t
+= count bigint
+select case a when 1 then b else 'x' end from t group by case a when 1 then b else 'x' end
+= case text
+select case when a in (1, 2) then count(*) end from t group by a
+= case bigint
+select a from t order by 3
+! 42P10 26 ORDER BY position 3 is not in select list
+select a from t order by 'x'
+! 42601 26 non-integer constant in ORDER BY
+select a from t order by 1.5
+! 42601 26 non-integer constant in ORDER BY
+select a from t order by null
+! 42601 26 non-integer constant in ORDER BY
+select a from t order by -1
+! 42P10 26 ORDER BY position -1 is not in select list
+select a from t order by 99999999999
+! 42601 26 non-integer constant in ORDER BY
+select 1 order by nope
+! 42703 19 column "nope" does not exist
+select a as q from t order by q+1
+! 42703 31 column "q" does not exist
+select a as x, b as x from t order by x
+! 42702 39 ORDER BY "x" is ambiguous
+select a as x, a as x from t order by x
+= x integer, x integer
+select a as b, b as q from t order by b, t.b desc nulls last
+= b integer, q text
+select distinct a from t order by b
+! 42P10 35 for SELECT DISTINCT, ORDER BY expressions must appear in select list
+select distinct a from t order by a+1
+! 42P10 35 for SELECT DISTINCT, ORDER BY expressions must appear in select list
+select distinct a, b from t order by 2, a
+= a integer, b text
+select distinct a+1 from t order by a+1
+= ?column? integer
+select 'x' as k order by k
+= k text
+select distinct 'x'
+= ?column? text
+select a from t limit a
+! 42P10 23 argument of LIMIT must not contain variables
+select a from t limit 'x'
+! 22P02 23 invalid input syntax for type bigint: "x"
+select a from t limit true
+! 42804 23 argument of LIMIT must be type bigint, not type boolean
+select 1 from t limit count(*)
+! 42803 23 aggregate functions are not allowed in LIMIT
+select a from t limit 1 + 1 offset 2
+= a integer
+select a from t offset b
+! 42804 24 argument of OFFSET must be type bigint, not type text
+select a from t limit null
+= a integer
+values (1,2),(3)
+! 42601 15 VALUES lists must all be the same length
+values (1),('x'::text)
+! 42804 13 VALUES types integer and text cannot be matched
+values (1),('x')
+! 22P02 13 invalid input syntax for type integer: "x"
+values (1, 'a'), (2.5, null) order by column1, 2
+= column1 numeric, column2 text
+values (1, default)
+! 42601 12 DEFAULT is not allowed in this context
+values (count(*))
+! 42803 9 aggregate functions are not allowed in VALUES
+insert into t values (1,2,3)
+= 
+insert into t values (1, 'x'), (2, 3)
+= 
+insert into t values (default, default), (1, 'x')
+= 
+insert into t values (1,2,3,4,5,6,7)
+! 42601 35 INSERT has more expressions than target columns
+insert into t(a,b) values (1)
+! 42601 17 INSERT has more target columns than expressions
+insert into t(a,a) values (1,2)
+! 42701 17 column "a" specified more than once
+insert into t(c, nope) values (1)
+! 42703 18 column "nope" of relation "t" does not exist
+insert into t(a) values ('x')
+! 22P02 26 invalid input syntax for type integer: "x"
+insert into t(a) values ('x'::text)
+! 42804 26 column "a" is of type integer but expression is of type text | You will need to rewrite or cast the expression.
+insert into t(a) values (true)
+! 42804 26 column "a" is of type integer but expression is of type boolean | You will need to rewrite or cast the expression.
+insert into t(a) values (1.5), (1), ('2')
+= 
+insert into t(a) values (a)
+! 42703 26 column "a" does not exist | There is a column named "a" in table "t", but it cannot be referenced from this part of the query.
+insert into t(a) values (count(*))
+! 42803 26 aggregate functions are not allowed in VALUES
+insert into t default values
+= 
+insert into t select 1,2,3,4,5,6,7
+! 42601 34 INSERT has more expressions than target columns
+insert into t(a,b) select 1
+! 42601 17 INSERT has more target columns than expressions
+insert into t select true
+! 42804 22 column "a" is of type integer but expression is of type boolean | You will need to rewrite or cast the expression.
+insert into t select 'x','y'
+! 22P02 22 invalid input syntax for type integer: "x"
+insert into t select '1','y'
+= 
+insert into t select * from t
+= 
+insert into t select b from t
+! 42804 22 column "a" is of type integer but expression is of type text | You will need to rewrite or cast the expression.
+insert into t(a) select distinct '1'
+! 42804 34 column "a" is of type integer but expression is of type text | You will need to rewrite or cast the expression.
+insert into t values (1,2),(3)
+! 42601 29 VALUES lists must all be the same length
+insert into t values (1),(1,2)
+! 42601 27 VALUES lists must all be the same length
+insert into nope values (1)
+! 42P01 13 relation "nope" does not exist
+update t set nope = 1
+! 42703 14 column "nope" of relation "t" does not exist
+update t set a = 1, a = 2
+! 42601 0 multiple assignments to same column "a"
+update t set a = 1, a = 2 where a
+! 42804 33 argument of WHERE must be type boolean, not type integer
+update t set a = 'x'::text
+! 42804 18 column "a" is of type integer but expression is of type text | You will need to rewrite or cast the expression.
+update t set a = true
+! 42804 18 column "a" is of type integer but expression is of type boolean | You will need to rewrite or cast the expression.
+update t set a = b
+! 42804 18 column "a" is of type integer but expression is of type text | You will need to rewrite or cast the expression.
+update t set a = a + 1.5, b = a, v = b
+= 
+update t set (a,b) = (1,2,3)
+! 42601 22 number of columns does not match number of values
+update t set (a,b) = (1,default)
+= 
+update t x set a = t.a
+! 42P01 20 invalid reference to FROM-clause entry for table "t" | Perhaps you meant to reference the table alias "x".
+update t x set a = x.a where x.b = 'y'
+= 
+update t set a = count(*)
+! 42803 18 aggregate functions are not allowed in UPDATE
+update nope set a = 1
+! 42P01 8 relation "nope" does not exist
+delete from t where a
+! 42804 21 argument of WHERE must be type boolean, not type integer
+delete from t where a = 1
+= 
+delete from t x where x.a = 1
+= 
+delete from nope
+! 42P01 13 relation "nope" does not exist
+create table nope.u(a int)
+! 3F000 14 schema "nope" does not exist
+create table u(a int, a int)
+! 42701 0 column "a" specified more than once
+create table u(a foo)
+! 42704 18 type "foo" does not exist
+create table u(a varchar(0))
+! 22023 18 length for type varchar must be at least 1
+create table u(a numeric(0))
+! 22023 18 NUMERIC precision 0 must be between 1 and 1000
+create table u(a numeric(5, 2), b varchar(3), c char, d bytea)
+= 
+create table u(a unknown)
+! 42P16 0 column "a" has pseudo-type unknown
+create table u(ctid int)
+! 42701 0 column name "ctid" conflicts with a system column name
+create table u(a anyelement)
+! 42P16 0 column "a" has pseudo-type anyelement
+create table u()
+= 
+create table pg_catalog.u(a int)
+! 42501 0 permission denied to create "pg_catalog.u" | System catalog modifications are currently disallowed.
+create table other.public.u(a int)
+! 0A000 14 cross-database references are not implemented: "other.public.u"
+create table t(a int)
+! 42P07 0 relation "t" already exists
+create table if not exists t(a int)
+= 
+drop table t
+= 
+drop table public.t, t
+= 
+drop table nope
+! 42P01 0 table "nope" does not exist
+drop table if exists nope
+= 
+drop table if exists t, nope
+= 
+drop table nope.t
+! 3F000 0 schema "nope" does not exist
+drop table if exists nope.t
+= 
+drop table pg_class
+! 42501 0 permission denied: "pg_class" is a system catalog
+select not 1 + 1
+! 42804 12 argument of NOT must be type boolean, not type integer
+select a from t where a + 1
+! 42804 23 argument of WHERE must be type boolean, not type integer
+select a from t where -a
+! 42804 23 argument of WHERE must be type boolean, not type integer
+select true and a + 1 is distinct from 2 + b from t
+! 42883 42 operator does not exist: integer + text | No operator matches the given name and argument types. You might need to add explicit type casts.
+select coalesce(1, b || 'x') from t
+! 42804 20 COALESCE types integer and text cannot be matched
+insert into t(a) values (1.5 = 2 or true)
+! 42804 26 column "a" is of type integer but expression is of type boolean | You will need to rewrite or cast the expression.
+insert into t(a) select t.a
+! 42P01 25 invalid reference to FROM-clause entry for table "t" | There is an entry for table "t", but it cannot be referenced from this part of the query.
+insert into t(a) select x.a from t x where b = nope
+! 42703 48 column "nope" does not exist
+select u.a from t, t u join t v on c = 1
+! 42702 36 column reference "c" is ambiguous
+select * from t a join t b on c = 1
+! 42702 31 column reference "c" is ambiguous
+select nope from t a, t b
+! 42703 8 column "nope" does not exist
+select case when a + 1 then 2 end from t
+! 42804 18 argument of CASE/WHEN must be type boolean, not type integer

@@ -651,10 +651,11 @@ fn case(p: *Parser) Error!Expr {
     const pos = (try p.take()).start;
     const operand = if (try p.isWord("when")) null else try expressionPointer(p);
     var whens: std.ArrayList(ast.When) = .empty;
-    while (try p.acceptWord("when")) {
+    while (try p.isWord("when")) {
+        const when = (try p.take()).start;
         const condition = try expression(p);
         try p.expectWord("then");
-        try p.append(ast.When, &whens, .{ .condition = condition, .result = try expression(p) });
+        try p.append(ast.When, &whens, .{ .pos = when, .condition = condition, .result = try expression(p) });
     }
     if (whens.items.len == 0) return p.unexpected();
     const otherwise = if (try p.acceptWord("else")) try expressionPointer(p) else null;

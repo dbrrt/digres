@@ -4,7 +4,12 @@
 
 pub const access = @import("access.zig");
 pub const ast = @import("ast.zig");
+pub const bind_query = @import("bind_query.zig");
+pub const bind_statement = @import("bind_statement.zig");
+pub const binder = @import("binder.zig");
+pub const binder_test = @import("binder_test.zig");
 pub const blob_store = @import("blob_store.zig");
+pub const bound = @import("bound.zig");
 pub const buffer_pool = @import("buffer_pool.zig");
 pub const builtins = @import("builtins.zig");
 pub const catalog = @import("catalog.zig");
@@ -49,6 +54,7 @@ pub const setting_checks = @import("setting_checks.zig");
 pub const sim = @import("sim.zig");
 pub const transaction_block = @import("transaction_block.zig");
 pub const tuple = @import("tuple.zig");
+pub const type_names = @import("type_names.zig");
 pub const type_registry = @import("type_registry.zig");
 pub const type_registry_test = @import("type_registry_test.zig");
 pub const value = @import("value.zig");

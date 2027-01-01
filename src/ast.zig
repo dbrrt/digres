@@ -87,7 +87,7 @@ pub const Unary = struct { operator: Operator, operand: *const Expr };
 pub const Binary = struct { operator: Operator, left: *const Expr, right: *const Expr };
 pub const IsTest = enum { null, true, false, unknown };
 pub const LikeKind = enum { like, ilike, similar };
-pub const When = struct { condition: Expr, result: Expr };
+pub const When = struct { pos: u32, condition: Expr, result: Expr };
 
 pub const Special = enum {
     coalesce,

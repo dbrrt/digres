@@ -51,6 +51,8 @@ pub const Runtime = struct {
     catalog: *const Catalog,
     user: []const u8 = "",
     database: []const u8 = "",
+    /// The first schema of the search path that exists.
+    schema: ?[]const u8 = null,
     process_id: u32 = 0,
     extra_float_digits: i32 = 1,
     escapes_bytea: bool = false,

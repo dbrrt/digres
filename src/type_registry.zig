@@ -10,6 +10,7 @@ const modules = .{
     @import("types/float.zig"),
     @import("types/text.zig"),
     @import("types/numeric.zig"),
+    @import("types/system.zig"),
 };
 
 const types = blk: {

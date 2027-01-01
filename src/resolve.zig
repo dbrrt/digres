@@ -96,7 +96,7 @@ pub fn functionByOid(oid: Oid) ?*const builtins.Function {
 }
 
 /// Places in `functions` of all functions with a name.
-fn functionsNamed(name: []const u8) []const u16 {
+pub fn functionsNamed(name: []const u8) []const u16 {
     const range = std.sort.equalRange(u16, &builtins.functions_by_name, name, struct {
         fn order(wanted: []const u8, index: u16) std.math.Order {
             return std.mem.order(u8, wanted, builtins.functions[index].name);
