@@ -20,6 +20,15 @@ pub const Attribute = struct {
 pub const TupleId = struct {
     block: u32,
     slot: u16,
+
+    /// As a number that queries can carry along.
+    pub fn toInt(id: TupleId) i64 {
+        return @as(i64, id.block) << 16 | id.slot;
+    }
+
+    pub fn fromInt(number: i64) TupleId {
+        return .{ .block = @intCast(number >> 16), .slot = @truncate(@as(u64, @bitCast(number))) };
+    }
 };
 
 pub const Header = struct {

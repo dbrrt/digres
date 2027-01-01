@@ -430,3 +430,9 @@ select nope from t a, t b
 ! 42703 8 column "nope" does not exist
 select case when a + 1 then 2 end from t
 ! 42804 18 argument of CASE/WHEN must be type boolean, not type integer
+create table n(a int not null null)
+! 42601 31 conflicting NULL/NOT NULL declarations for column "a" of table "n"
+create table n(a int null not null)
+! 42601 27 conflicting NULL/NOT NULL declarations for column "a" of table "n"
+create table n(a int not null not null)
+= 

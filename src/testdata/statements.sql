@@ -214,3 +214,6 @@ select u.a from t, t u join t v on c = 1
 select * from t a join t b on c = 1
 select nope from t a, t b
 select case when a + 1 then 2 end from t
+create table n(a int not null null)
+create table n(a int null not null)
+create table n(a int not null not null)

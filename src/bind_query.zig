@@ -23,7 +23,7 @@ pub fn select(b: *Binder, s: *const ast.Select, keeps_unknown: bool) SqlError!bo
     if (s.with_ties) return b.unsupported(s.pos, "WITH TIES");
 
     var targets: std.ArrayList(Target) = .empty;
-    var plan: Plan = undefined;
+    var source: Plan = undefined;
     var core: ast.SelectCore = .{};
     switch (s.body) {
         .select => |c| {
@@ -32,12 +32,12 @@ pub fn select(b: *Binder, s: *const ast.Select, keeps_unknown: bool) SqlError!bo
             if (c.windows.len > 0) return b.unsupported(c.windows[0].pos, "WINDOW");
             if (c.distinct == .on) return b.unsupported(s.pos, "DISTINCT ON");
             if (c.group_distinct) return b.unsupported(s.pos, "GROUP BY DISTINCT");
-            plan = try fromList(b, c.from);
+            source = try fromList(b, c.from);
             b.place = .targets;
             for (c.targets) |*target| try bindTarget(b, &targets, target);
         },
         .values => |lists| {
-            plan = try values(b, lists);
+            source = try values(b, lists);
             try expand(b, &targets, &b.tables.items[b.first_table], s.pos);
         },
         .set_operation => return b.unsupported(s.pos, "UNION, INTERSECT or EXCEPT"),
@@ -61,7 +61,8 @@ pub fn select(b: *Binder, s: *const ast.Select, keeps_unknown: bool) SqlError!bo
         };
     }
 
-    if (core.where) |where| plan = try filter(b, plan, where);
+    if (core.where) |where| source = try filter(b, source, where);
+    var plan = try b.create(source);
 
     b.place = .having;
     var having: ?Expr = if (core.having) |having| try b.condition(having, "HAVING") else null;
@@ -102,38 +103,42 @@ pub fn select(b: *Binder, s: *const ast.Select, keeps_unknown: bool) SqlError!bo
     if (keys.items.len > 0 or b.aggregates.items.len > 0 or having != null) {
         const key_types = try b.rt.alloc(*const value.Type, keys.items.len);
         for (keys.items, key_types) |key, *t| t.* = try b.comparison(key.type_id, key.pos, .equality);
-        plan = .{ .width = @intCast(keys.items.len + b.aggregates.items.len), .node = .{ .aggregate = .{
-            .input = try b.create(plan),
+        plan = try over(b, keys.items.len + b.aggregates.items.len, .{ .aggregate = .{
+            .input = plan,
             .keys = keys.items,
             .key_types = key_types,
             .aggregates = b.aggregates.items,
             .is_single = keys.items.len == 0,
-        } } };
+        } });
         const grouped: Grouped = .{ .b = b, .keys = keys.items };
         for (targets.items) |*target| target.expr = try grouped.expr(target.expr);
         if (having) |*condition| {
             condition.* = try grouped.expr(condition.*);
-            plan = .{ .width = plan.width, .node = .{ .filter = .{ .input = try b.create(plan), .condition = try b.create(condition.*) } } };
+            plan = try over(b, plan.width, .{ .filter = .{ .input = plan, .condition = try b.create(condition.*) } });
         }
     }
 
     const exprs = try b.rt.alloc(Expr, targets.items.len);
     for (targets.items, exprs) |target, *expr| expr.* = target.expr;
-    plan = .{ .width = @intCast(exprs.len), .node = .{ .project = .{ .input = try b.create(plan), .exprs = exprs } } };
+    plan = try over(b, exprs.len, .{ .project = .{ .input = plan, .exprs = exprs } });
     if (is_distinct) {
         const column_types = try b.rt.alloc(*const value.Type, count);
         for (exprs, column_types) |expr, *t| t.* = try b.comparison(expr.type_id, expr.pos, .equality);
-        plan = .{ .width = plan.width, .node = .{ .distinct = .{ .input = try b.create(plan), .types = column_types } } };
+        plan = try over(b, plan.width, .{ .distinct = .{ .input = plan, .types = column_types } });
     }
     if (sort_keys.len > 0) {
-        plan = .{ .width = plan.width, .node = .{ .sort = .{ .input = try b.create(plan), .keys = sort_keys } } };
+        plan = try over(b, plan.width, .{ .sort = .{ .input = plan, .keys = sort_keys } });
     }
     const offset = if (s.offset) |e| try rowCount(b, e, .offset) else null;
     const limit = if (s.limit) |e| try rowCount(b, e, .limit) else null;
     if (offset != null or limit != null) {
-        plan = .{ .width = plan.width, .node = .{ .limit = .{ .input = try b.create(plan), .limit = limit, .offset = offset } } };
+        plan = try over(b, plan.width, .{ .limit = .{ .input = plan, .limit = limit, .offset = offset } });
     }
-    return .{ .plan = try b.create(plan), .outputs = outputs, .has_scans = b.has_scans };
+    return .{ .plan = plan, .outputs = outputs, .has_scans = b.has_scans };
+}
+
+fn over(b: *Binder, width: usize, node: Plan.Node) SqlError!*const Plan {
+    return b.create(Plan{ .width = @intCast(width), .node = node });
 }
 
 pub fn filter(b: *Binder, input: Plan, where: *const ast.Expr) SqlError!Plan {

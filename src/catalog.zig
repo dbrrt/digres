@@ -18,7 +18,7 @@ const max_item_len = @import("page.zig").max_item_len;
 pub const Oid = rows.Oid;
 
 /// Marks rows that were there before any transaction.
-const bootstrap_xid = 1;
+pub const bootstrap_xid = 1;
 
 pub const Relation = struct {
     /// Owns everything here.

@@ -227,8 +227,17 @@ pub fn createTable(b: *Binder, c: *const ast.CreateTable) SqlError!bound.CreateT
 
     const columns = try b.rt.alloc(catalog.NewColumn, c.columns.len);
     for (c.columns, columns, 0..) |*definition, *column, i| {
+        var is_not_null: ?bool = null;
         for (definition.constraints) |constraint| {
-            if (constraint.kind != .null) return b.unsupported(constraint.pos, "a constraint");
+            const wanted = switch (constraint.kind) {
+                .null => false,
+                .not_null => true,
+                else => return b.unsupported(constraint.pos, "a constraint"),
+            };
+            if (is_not_null orelse wanted != wanted) {
+                return b.failAt(.syntax_error, constraint.pos, "conflicting NULL/NOT NULL declarations for column \"{s}\" of table \"{s}\"", .{ definition.name, name });
+            }
+            is_not_null = wanted;
         }
         if (definition.collation) |collation| return b.unsupported(collation.pos, "a collation");
         for (c.columns[0..i]) |other| if (std.mem.eql(u8, other.name, definition.name)) {
@@ -243,7 +252,7 @@ pub fn createTable(b: *Binder, c: *const ast.CreateTable) SqlError!bound.CreateT
             return b.rt.diag.fail(.invalid_table_definition, "column \"{s}\" has pseudo-type {s}", .{ definition.name, try b.typeName(resolved.oid) });
         }
         _ = try b.typeCode(resolved.oid, type_name.name.pos);
-        column.* = .{ .name = definition.name, .type_id = resolved.oid, .type_modifier = resolved.modifier };
+        column.* = .{ .name = definition.name, .type_id = resolved.oid, .type_modifier = resolved.modifier, .is_not_null = is_not_null orelse false };
     }
     return .{ .new = .{ .namespace = namespace, .name = name, .columns = columns } };
 }
@@ -266,15 +275,16 @@ pub fn dropTable(b: *Binder, d: *const ast.Drop) SqlError!bound.DropTable {
         if (findDropped(b, name) catch |err| {
             const report = b.rt.diag.report.?;
             if (!d.if_exists or report.state != .invalid_schema_name) return err;
-            skipped.append(b.arena(), try b.dupe(u8, report.message)) catch return b.rt.diag.outOfMemory();
+            const message = std.fmt.allocPrint(b.arena(), "{s}, skipping", .{report.message}) catch return b.rt.diag.outOfMemory();
+            skipped.append(b.arena(), message) catch return b.rt.diag.outOfMemory();
             continue;
         }) |relation| {
             if (relation.isCatalog()) return deniedCatalog(b, relation);
             if (std.mem.indexOfScalar(*Relation, relations.items, relation) != null) continue;
             relations.append(b.arena(), relation) catch return b.rt.diag.outOfMemory();
         } else {
-            const message = std.fmt.allocPrint(b.arena(), "table \"{s}\" does not exist", .{name.last()}) catch return b.rt.diag.outOfMemory();
-            if (!d.if_exists) return b.rt.diag.fail(.undefined_table, "{s}", .{message});
+            if (!d.if_exists) return b.rt.diag.fail(.undefined_table, "table \"{s}\" does not exist", .{name.last()});
+            const message = std.fmt.allocPrint(b.arena(), "table \"{s}\" does not exist, skipping", .{name.last()}) catch return b.rt.diag.outOfMemory();
             skipped.append(b.arena(), message) catch return b.rt.diag.outOfMemory();
         }
     }
