@@ -109,3 +109,26 @@ test "all system catalogs can be read" {
     }
     try testing.expectEqualStrings("pg_class\n", try f.run("select relname from pg_class where oid = 1259"));
 }
+
+test "repeated updates with VACUUM don't make a table grow" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const c = &f.database.tx.catalog;
+    _ = try f.run("create table grows (a int, b text)");
+    _ = try f.run("insert into grows values (0, 'some text'), (1, 'some text')");
+    for (0..8) |_| _ = try f.run("insert into grows select a + 1, b from grows");
+    const store = f.database.memory.store();
+    const heap = c.findRelation(2200, "grows").?.heap.relation;
+    var largest: u32 = 0;
+    for (0..30) |i| {
+        try testing.expectEqualStrings("UPDATE 512\n", try f.run("update grows set a = a + 1"));
+        try testing.expectEqualStrings("VACUUM\n", try f.run("vacuum grows"));
+        const blocks = try store.blockCount(heap);
+        if (i < 3) largest = @max(largest, blocks) else try testing.expect(blocks <= largest);
+    }
+    _ = try f.run("delete from grows where a < 1000000");
+    try testing.expect(try store.blockCount(heap) > 0);
+    _ = try f.run("vacuum");
+    try testing.expectEqual(0, try store.blockCount(heap));
+}

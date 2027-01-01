@@ -214,7 +214,7 @@ pub const Client = struct {
         return c.reply();
     }
 
-    fn expect(c: *Client, expected: []const u8, text: []const u8) !void {
+    pub fn expect(c: *Client, expected: []const u8, text: []const u8) !void {
         try testing.expectEqualStrings(expected, try c.query(text));
     }
 };
