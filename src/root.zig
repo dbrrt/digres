@@ -38,6 +38,7 @@ pub const parser = @import("parser.zig");
 pub const parser_test = @import("parser_test.zig");
 pub const protocol = @import("protocol.zig");
 pub const registry = @import("registry.zig");
+pub const resolve = @import("resolve.zig");
 pub const scram = @import("scram.zig");
 pub const server = @import("server.zig");
 pub const server_test = @import("server_test.zig");

@@ -455,13 +455,14 @@ pub fn storageFailure(diag: *Diagnostics, err: HeapError) SqlError {
 const testing = std.testing;
 const MemoryPageStore = @import("page_store.zig").MemoryPageStore;
 
-const Fixture = struct {
+/// A new database in memory, for tests.
+pub const Fixture = struct {
     memory: MemoryPageStore,
     pool: BufferPool,
     diag: Diagnostics,
     catalog: Catalog,
 
-    fn init(f: *Fixture) !void {
+    pub fn init(f: *Fixture) !void {
         f.memory = .init(testing.allocator, testing.io);
         f.pool = try .init(testing.allocator, testing.io, f.memory.store(), 16);
         f.diag = .init(testing.allocator);
@@ -476,7 +477,7 @@ const Fixture = struct {
         try f.catalog.load(&f.diag);
     }
 
-    fn deinit(f: *Fixture) void {
+    pub fn deinit(f: *Fixture) void {
         f.catalog.deinit();
         f.diag.deinit();
         f.pool.deinit();

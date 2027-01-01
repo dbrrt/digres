@@ -79,7 +79,7 @@ create temp view t as select * from pg_type where typnamespace = 'pg_catalog'::r
   'regproc','text','oid','tid','xid','cid','oidvector','json','pg_node_tree','float4','float8','unknown','varchar','bpchar',
   'date','time','timestamp','timestamptz','interval','timetz','bit','varbit','numeric','uuid','jsonb','aclitem','regclass',
   'regtype','regnamespace','regrole','regprocedure','regoper','regoperator','refcursor','xid8','money','inet','cidr',
-  'record','void','any','anyelement','anyarray','anynonarray','anyenum','anyrange','anycompatible','anycompatiblearray',
+  'record','void','any','anyelement','anyarray','anynonarray','anyenum','anyrange','anymultirange','anycompatiblerange','anycompatiblemultirange','anycompatible','anycompatiblearray',
   'anycompatiblenonarray','cstring','trigger'))
   or typelem in (select oid from pg_type where typnamespace = 'pg_catalog'::regnamespace and typtype in ('b', 'p') and typname in
   ('bool','bytea','char','name','int8','int2','int2vector','int4','regproc','text','oid','tid','xid','cid','oidvector','json',
