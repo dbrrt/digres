@@ -12,7 +12,7 @@ const SqlError = @import("diag.zig").Error;
 pub const path = "digres.control";
 
 /// Raised when any persistent format changes.
-pub const format_version = 2;
+pub const format_version = 3;
 
 const magic = "DIGRES\x00\x01";
 const max_len = 512;

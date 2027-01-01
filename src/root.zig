@@ -36,6 +36,7 @@ pub const keywords = @import("keywords.zig");
 pub const lexer = @import("lexer.zig");
 pub const lifecycle = @import("lifecycle.zig");
 pub const log = @import("log.zig");
+pub const maintenance = @import("maintenance.zig");
 pub const memory = @import("memory.zig");
 pub const page = @import("page.zig");
 pub const page_log = @import("page_log.zig");

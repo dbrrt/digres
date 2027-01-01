@@ -159,7 +159,6 @@ pub const Catalog = struct {
             .relfilenode = oid,
             .relnatts = @intCast(columns.len),
         };
-        try c.insertRow(diag, rows.Class, class);
         const relation = try c.addRelation(diag, class);
         for (columns) |attribute| {
             try c.insertRow(diag, rows.Attribute, attribute);
@@ -175,15 +174,18 @@ pub const Catalog = struct {
             try c.insertRow(diag, rows.AttributeDefault, default);
             try addDefault(diag, relation, default);
         };
+        // This is last: a crash before it leaves rows that `removeLeftovers` finds.
+        try c.insertRow(diag, rows.Class, class);
         return relation;
     }
 
     /// The relation is gone afterwards.
     pub fn dropTable(c: *Catalog, diag: *Diagnostics, relation: *Relation) SqlError!void {
         const oid = relation.class.oid;
+        // This is first: after a crash, `removeLeftovers` does the rest.
+        try c.deleteRows(diag, rows.Class, "oid", oid);
         try c.deleteRows(diag, rows.AttributeDefault, "adrelid", oid);
         try c.deleteRows(diag, rows.Attribute, "attrelid", oid);
-        try c.deleteRows(diag, rows.Class, "oid", oid);
         const row_type = c.types.get(relation.class.reltype).?;
         for ([_]Oid{ row_type.typarray, row_type.oid }) |type_oid| {
             try c.deleteRows(diag, rows.Type, "oid", type_oid);
@@ -414,6 +416,42 @@ pub const Catalog = struct {
         while (relations.next()) |relation| for (relation.*.columns) |column| {
             if (column.attnum == 0) return corrupt(diag, rows.Attribute);
         };
+    }
+
+    /// Removes rows that belong to no table, because a crash interrupted `createTable` or
+    /// `dropTable`. Called before `load`. Files may stay until their number is used again.
+    pub fn removeLeftovers(c: *Catalog, diag: *Diagnostics) SqlError!void {
+        var tables: std.AutoHashMapUnmanaged(Oid, void) = .empty;
+        defer tables.deinit(c.gpa);
+        try c.collect(diag, rows.Class, "oid", &tables);
+        try c.keepRows(diag, rows.AttributeDefault, "adrelid", &tables);
+        try c.keepRows(diag, rows.Attribute, "attrelid", &tables);
+        // Row types belong to a table, and arrays to their element type.
+        tables.put(c.gpa, 0, {}) catch return diag.outOfMemory();
+        try c.keepRows(diag, rows.Type, "typrelid", &tables);
+        var types: std.AutoHashMapUnmanaged(Oid, void) = .empty;
+        defer types.deinit(c.gpa);
+        types.put(c.gpa, 0, {}) catch return diag.outOfMemory();
+        try c.collect(diag, rows.Type, "oid", &types);
+        try c.keepRows(diag, rows.Type, "typelem", &types);
+    }
+
+    fn collect(c: *Catalog, diag: *Diagnostics, comptime Row: type, comptime field: []const u8, set: *std.AutoHashMapUnmanaged(Oid, void)) SqlError!void {
+        var scan = c.catalogHeap(Row).scan() catch |err| return storageFailure(diag, err);
+        while (scan.next() catch |err| return storageFailure(diag, err)) |item| {
+            const row = rows.decode(Row, item.bytes) catch return corrupt(diag, Row);
+            set.put(c.gpa, @field(row, field), {}) catch return diag.outOfMemory();
+        }
+    }
+
+    /// Deletes all rows whose value is not in the set.
+    fn keepRows(c: *Catalog, diag: *Diagnostics, comptime Row: type, comptime field: []const u8, set: *const std.AutoHashMapUnmanaged(Oid, void)) SqlError!void {
+        const heap = c.catalogHeap(Row);
+        var scan = heap.scan() catch |err| return storageFailure(diag, err);
+        while (scan.next() catch |err| return storageFailure(diag, err)) |item| {
+            const row = rows.decode(Row, item.bytes) catch return corrupt(diag, Row);
+            if (!set.contains(@field(row, field))) _ = heap.delete(item.id) catch |err| return storageFailure(diag, err);
+        }
     }
 
     fn loadRow(c: *Catalog, diag: *Diagnostics, comptime Row: type, row: Row) SqlError!void {

@@ -115,6 +115,13 @@ pub const definitions = [_]Definition{
         .description = "Memory one query may use",
         .context = .server,
     },
+    onServer(timeout("checkpoint_timeout", 5 * 60_000, max_timeout, "Longest time between checkpoints")),
+    .{
+        .name = "max_wal_size",
+        .kind = .{ .integer = .{ .default = 1024 * mib, .min = 32 * mib, .max = 1 << 44, .unit = .bytes } },
+        .description = "Size of the write-ahead log that checkpoints aim for",
+        .context = .server,
+    },
     onServer(choice("log_level", "info", &.{ "debug", "info", "warning", "error" }, "Lowest level that is logged")),
     onServer(boolean("fsync", true, "Wait for data to reach stable storage")),
 

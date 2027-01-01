@@ -147,6 +147,8 @@ pub fn dirName(path: []const u8) []const u8 {
 pub const DirFiles = struct {
     io: Io,
     dir: Io.Dir,
+    /// Without syncs, a crash of the system can destroy everything.
+    has_sync: bool = true,
 
     pub fn files(d: *DirFiles) Files {
         return .{ .ptr = d, .vtable = &vtable };
@@ -212,6 +214,7 @@ pub const DirFiles = struct {
     }
 
     fn sync(ctx: *anyopaque, handle: Handle) Error!void {
+        if (!self(ctx).has_sync) return;
         // On Darwin, fsync leaves data in the drive's cache. Some file systems lack F_FULLFSYNC.
         if (comptime builtin.os.tag.isDarwin()) {
             if (std.c.fcntl(handle, std.c.F.FULLFSYNC, @as(c_int, 0)) != -1) return;

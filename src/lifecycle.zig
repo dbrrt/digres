@@ -23,6 +23,8 @@ const default_config =
     \\#unix_socket_directory = '/tmp'
     \\#max_connections = 100
     \\#shared_buffers = 128MB
+    \\#checkpoint_timeout = 5min
+    \\#max_wal_size = 1GB
     \\#log_level = info
     \\
 ;
@@ -48,10 +50,9 @@ pub fn initDirectory(io: Io, gpa: Allocator, diag: *Diagnostics, path: []const u
         return ioFailure(diag, "write", config_file, err);
     dir.writeFile(io, .{ .sub_path = access_file, .data = access.default_file }) catch |err|
         return ioFailure(diag, "write", access_file, err);
-    try Database.create(io, gpa, diag, dir);
-    // The control file is last: a directory without it was not fully created.
+    // The control file comes last: a directory without it was not fully created.
     var dir_files: DirFiles = .{ .io = io, .dir = dir };
-    try Control.create(io).save(diag, dir_files.files());
+    try Database.create(io, gpa, diag, dir_files.files(), .{});
 }
 
 /// Proof that this process is the only server on a data directory.
@@ -179,8 +180,9 @@ fn onStopSignal(_: posix.SIG) callconv(.c) void {
     stop_requested.store(true, .release);
 }
 
-pub fn waitForStop(io: Io) void {
-    while (!stop_requested.load(.acquire)) io.sleep(poll_interval, .awake) catch return;
+/// Returns when a signal arrives or the storage fails.
+pub fn waitForStop(io: Io, database: *const Database) void {
+    while (!stop_requested.load(.acquire) and !database.hasFailed()) io.sleep(poll_interval, .awake) catch return;
 }
 
 fn openDirectory(io: Io, diag: *Diagnostics, path: []const u8) SqlError!Io.Dir {

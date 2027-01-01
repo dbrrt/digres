@@ -9,6 +9,7 @@ const Config = @import("config.zig").Config;
 const credentials = @import("credentials.zig");
 const Database = @import("database.zig").Database;
 const Diagnostics = @import("diag.zig").Diagnostics;
+const DirFiles = @import("files.zig").DirFiles;
 const Logger = @import("log.zig").Logger;
 const Server = @import("server.zig").Server;
 const TestClient = @import("scram.zig").TestClient;
@@ -21,6 +22,7 @@ const Fixture = struct {
     diag: Diagnostics,
     log_writer: Io.Writer.Discarding,
     logger: Logger,
+    files: DirFiles,
     database: Database,
     server: Server,
     is_running: bool,
@@ -42,7 +44,8 @@ const Fixture = struct {
         for (settings) |setting| try f.config.set(&f.diag, setting[0], setting[1], .flag);
         const suffix = try std.fmt.bufPrint(f.path_buffer[directory.len..], "/.s.PGSQL.{d}", .{f.config.getInteger("port")});
         f.path = f.path_buffer[0 .. directory.len + suffix.len];
-        try Database.create(io, testing.allocator, &f.diag, f.tmp.dir);
+        f.files = .{ .io = io, .dir = f.tmp.dir };
+        try Database.create(io, testing.allocator, &f.diag, f.files.files(), .{});
         try f.openDatabase();
         errdefer f.database.close();
         try f.server.start(&f.diag, f.options(access_rules));
@@ -50,12 +53,12 @@ const Fixture = struct {
     }
 
     fn openDatabase(f: *Fixture) !void {
-        try f.database.open(io, testing.allocator, &f.diag, f.tmp.dir, 1 << 20);
+        try f.database.open(io, testing.allocator, &f.diag, f.files.files(), .{ .cache_size = 1 << 20 });
     }
 
-    fn restart(f: *Fixture) !void {
+    fn restart(f: *Fixture, how: enum { clean, killed }) !void {
         f.stop();
-        try f.database.flush(&f.diag);
+        if (how == .clean) try f.database.checkpoint(&f.diag);
         f.database.close();
         try f.openDatabase();
         try f.server.start(&f.diag, f.options(access.default_file));
@@ -268,7 +271,7 @@ test "queries, errors and settings" {
     try testing.expectEqualStrings("FATAL 08P01 closed", try c.reply());
 }
 
-test "tables survive a clean restart" {
+test "tables survive restarts" {
     var f: Fixture = undefined;
     try f.init(access.default_file, &.{});
     defer f.deinit();
@@ -287,11 +290,19 @@ test "tables survive a clean restart" {
         try c.expect("UPDATE 1; WARNING 0A000 ERROR 22012 I", "UPDATE t SET a = 3 WHERE a = 2; SELECT 1 / 0");
         try c.expect("SET; 1e+20 \\001 SELECT 1; I", "SET bytea_output = escape; SELECT 1e20::float8, '\\x01'::bytea");
     }
-    try f.restart();
+    for ([_]u64{ 0, 1 }) |expected| {
+        try f.restart(if (expected == 0) .clean else .killed);
+        try testing.expectEqual(expected, @min(1, f.database.replayed_count));
+        var c: Client = undefined;
+        try f.login(&c);
+        defer c.close();
+        try c.expect("1 y 3 null SELECT 2; I", "SELECT * FROM t ORDER BY a");
+        try c.expect("CREATE TABLE; INSERT 0 1; DELETE 1; I", "CREATE TABLE v (a int); INSERT INTO v VALUES (1); DELETE FROM v");
+        try c.expect("DROP TABLE; I", "DROP TABLE v");
+    }
     var c: Client = undefined;
     try f.login(&c);
     defer c.close();
-    try c.expect("1 y 3 null SELECT 2; I", "SELECT * FROM t ORDER BY a");
     try c.expect("ERROR 42P01 at 15 I", "SELECT * FROM gone");
     try c.expect("CREATE TABLE; INSERT 0 2; 2 SELECT 1; I", "CREATE TABLE u (a int); INSERT INTO u SELECT a FROM t; SELECT count(*) FROM u");
 }

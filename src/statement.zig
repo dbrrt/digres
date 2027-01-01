@@ -13,8 +13,10 @@ const Catalog = @import("catalog.zig").Catalog;
 const changes = @import("changes.zig");
 const Column = @import("protocol.zig").Column;
 const Executor = @import("executor.zig").Executor;
+const Lsn = @import("page.zig").Lsn;
 const registry = @import("type_registry.zig");
 const SqlError = @import("diag.zig").Error;
+const storageFailure = @import("catalog.zig").storageFailure;
 const type_names = @import("type_names.zig");
 const value = @import("value.zig");
 
@@ -38,6 +40,16 @@ pub const Context = struct {
 /// Returns the command tag, allocated in the arena. `client` has the functions `rowDescription`,
 /// `dataRow` and `report` of `protocol.Backend`.
 pub fn run(c: *Context, client: anytype, kind: ast.Statement.Kind, source: []const u8) Error![]const u8 {
+    var end: Lsn = 0;
+    const result = try execute(c, client, kind, source, &end);
+    // Without the lock, so that others can join this flush. Reads wait too: what they saw may not
+    // be durable yet.
+    if (c.catalog.pool.wal) |wal| wal.flush(end) catch |err| return storageFailure(c.rt.diag, err);
+    return result;
+}
+
+/// Sets `end` to the end of the log that the result depends on.
+fn execute(c: *Context, client: anytype, kind: ast.Statement.Kind, source: []const u8, end: *Lsn) Error![]const u8 {
     const is_change = kind != .select;
     if (is_change and c.is_read_only) {
         return c.rt.diag.fail(.read_only_sql_transaction, "cannot execute {s} in a read-only transaction", .{switch (kind) {
@@ -53,7 +65,10 @@ pub fn run(c: *Context, client: anytype, kind: ast.Statement.Kind, source: []con
         try c.rt.interrupt.sleep(c.rt.diag, .fromMilliseconds(1));
     }
     var is_locked = true;
-    defer if (is_locked) if (is_change) c.lock.unlock(c.io) else c.lock.unlockShared(c.io);
+    defer if (is_locked) {
+        if (c.catalog.pool.wal) |wal| end.* = wal.end();
+        if (is_change) c.lock.unlock(c.io) else c.lock.unlockShared(c.io);
+    };
 
     const arena = c.rt.arena;
     const diag = c.rt.diag;

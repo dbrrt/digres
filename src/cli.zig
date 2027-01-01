@@ -8,8 +8,10 @@ const Config = @import("config.zig").Config;
 const Database = @import("database.zig").Database;
 const Diagnostics = @import("diag.zig").Diagnostics;
 const SqlError = @import("diag.zig").Error;
+const DirFiles = @import("files.zig").DirFiles;
 const lifecycle = @import("lifecycle.zig");
 const log = @import("log.zig");
+const Maintenance = @import("maintenance.zig").Maintenance;
 const Server = @import("server.zig").Server;
 
 pub const version = @import("build_options").version;
@@ -137,9 +139,21 @@ fn runCommand(
             var logger: log.Logger = .{ .io = ctx.io, .writer = ctx.stderr, .min_level = logLevel(config) };
             const access_rules = try owned.readAccessRules(ctx.io, diag, ctx.gpa);
             defer ctx.gpa.free(access_rules);
+            var dir_files: DirFiles = .{ .io = ctx.io, .dir = owned.dir, .has_sync = config.getBoolean("fsync") };
             var database: Database = undefined;
-            try database.open(ctx.io, ctx.gpa, diag, owned.dir, @intCast(config.getInteger("shared_buffers")));
+            try database.open(ctx.io, ctx.gpa, diag, dir_files.files(), .{
+                .cache_size = @intCast(config.getInteger("shared_buffers")),
+                .checkpoint_interval = .fromMilliseconds(config.getInteger("checkpoint_timeout")),
+                .max_wal_size = @intCast(config.getInteger("max_wal_size")),
+            });
             defer database.close();
+            if (database.replayed_count > 0) {
+                logger.log(.info, "recovered from a crash", .{ .changes = database.replayed_count });
+            }
+            var maintenance: Maintenance = undefined;
+            maintenance.start(ctx.io, ctx.gpa, &database, &logger) catch |err|
+                return diag.fail(.io_error, "could not start a thread: {t}", .{err});
+            defer maintenance.stop();
             var server: Server = undefined;
             try server.start(diag, .{
                 .io = ctx.io,
@@ -156,10 +170,14 @@ fn runCommand(
                 .address = config.getString("listen_address"),
                 .port = config.getInteger("port"),
             });
-            lifecycle.waitForStop(ctx.io);
-            logger.log(.info, "server is stopping", .{});
+            lifecycle.waitForStop(ctx.io, &database);
+            if (database.hasFailed()) {
+                logger.log(.err, "storage failed; restart the server to recover", .{});
+            } else {
+                logger.log(.info, "server is stopping", .{});
+            }
             server.stop();
-            try database.flush(diag);
+            try database.checkpoint(diag);
             logger.log(.info, "server stopped", .{});
         },
         .stop => {
