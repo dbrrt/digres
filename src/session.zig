@@ -24,6 +24,7 @@ const scram = @import("scram.zig");
 const Server = @import("server.zig").Server;
 const SessionSettings = @import("session_settings.zig").SessionSettings;
 const statement_mod = @import("statement.zig");
+const Transaction = @import("transaction.zig").Transaction;
 const transaction_block = @import("transaction_block.zig");
 const TransactionBlock = transaction_block.TransactionBlock;
 
@@ -58,10 +59,9 @@ const Session = struct {
     diag: Diagnostics,
     memory: SessionMemory,
     settings: SessionSettings,
+    tx: Transaction,
     block: TransactionBlock,
     connection: Connection,
-    /// The open transaction has changed tables.
-    has_table_changes: bool = false,
     user: []const u8 = "",
     stage: enum { start, login, queries } = .start,
     read_buffer: [8 * 1024]u8,
@@ -76,17 +76,21 @@ const Session = struct {
             .logger = server.logger.session(peer.key.process_id),
             .diag = .init(server.gpa),
             .memory = undefined,
+            .tx = undefined,
             .settings = .init(server.gpa, server.io, server.config),
-            .block = .{ .gpa = server.gpa, .settings = &s.settings },
+            .block = .{ .gpa = server.gpa, .settings = &s.settings, .tx = &s.tx },
             .connection = .init(server.io, peer.stream, &s.read_buffer, &s.write_buffer),
             .read_buffer = undefined,
             .write_buffer = undefined,
         };
         s.memory.init(server.gpa, @intCast(server.config.getInteger("query_memory_limit")));
+        const database = server.database;
+        s.tx.init(server.gpa, &database.catalog, &database.transactions, &database.locks, &peer.interrupt, @bitCast(peer.key.process_id));
     }
 
     fn deinit(s: *Session) void {
         s.block.deinit();
+        s.tx.deinit();
         s.settings.deinit();
         s.memory.deinit();
         s.diag.deinit();
@@ -121,7 +125,7 @@ const Session = struct {
             switch (try s.nextMessage()) {
                 .query => |text| try s.query(text),
                 .terminate => return,
-                .sync => s.block.endMessage(),
+                .sync => {},
                 // The rest of a copy that failed. These get no answer.
                 .flush, .copy_data, .copy_done, .copy_fail => is_ready = false,
                 .parse, .bind, .describe, .execute, .close => {
@@ -377,12 +381,9 @@ const Session = struct {
             const report = s.diag.report.?;
             if (report.severity != .err) return err;
             s.logger.log(.debug, "statement failed", .{ .state = report.state, .message = report.message });
-            if (s.block.state == .implicit) try s.warnOfTableChanges();
             s.block.fail();
             try s.client().report(report);
         };
-        s.block.endMessage();
-        if (s.block.state == .idle) s.has_table_changes = false;
         s.diag.clear();
     }
 
@@ -390,11 +391,13 @@ const Session = struct {
         try checkEncoding(&s.diag, text);
         const statements = try parser.parse(&s.diag, s.memory.query(), text);
         if (statements.len == 0) try s.client().emptyQuery();
-        for (statements) |statement| {
+        for (statements, 1..) |statement, n| {
             s.peer.interrupt.startStatement(s.settings.getInteger("statement_timeout"));
             try s.peer.interrupt.check(&s.diag);
             try s.block.startStatement(&s.diag, statement.kind);
             const tag = try s.execute(statement.kind, text, statements.len > 1);
+            // The client may rely on what it is told.
+            if (n == statements.len) try s.block.endMessage(&s.diag);
             try s.client().commandComplete(tag);
         }
     }
@@ -404,15 +407,20 @@ const Session = struct {
         const is_in_block = has_others or s.block.state == .explicit;
         switch (kind) {
             .select, .insert, .update, .delete, .create_table, .drop => {
-                if (kind != .create_table and kind != .drop) s.block.has_queried = true;
-                const tag = try s.runStatement(kind, source);
-                if (kind != .select and is_in_block) s.has_table_changes = true;
-                return tag;
+                s.block.has_queried = true;
+                return s.runStatement(kind, source);
+            },
+            .lock => {
+                if (!is_in_block) try s.block.requireBlock(&s.diag, "LOCK TABLE");
+                return s.runStatement(kind, source);
+            },
+            .vacuum => {
+                if (is_in_block) return s.diag.fail(.active_sql_transaction, "VACUUM cannot run inside a transaction block", .{});
+                return s.runStatement(kind, source);
             },
             .transaction => |transaction| {
                 const outcome = try s.block.execute(&s.diag, transaction);
                 if (outcome.warning) |warning| try s.sendNotice(warning);
-                if (std.mem.eql(u8, outcome.tag, "ROLLBACK")) try s.warnOfTableChanges();
                 return outcome.tag;
             },
             .set => |set| {
@@ -460,23 +468,23 @@ const Session = struct {
 
     /// Runs a statement that works with tables, or a query.
     fn runStatement(s: *Session, kind: ast.Statement.Kind, source: []const u8) Error![]const u8 {
-        const database = s.server.database;
+        s.tx.keeps_snapshot = !std.mem.endsWith(u8, s.settings.getString("transaction_isolation"), "committed");
+        s.tx.owner.lock_timeout_ms = s.settings.getInteger("lock_timeout");
+        s.tx.owner.deadlock_timeout_ms = s.settings.getInteger("deadlock_timeout");
         var context: statement_mod.Context = .{
-            .io = s.io,
             .gpa = s.memory.query_limit.allocator(),
             .rt = .{
                 .diag = &s.diag,
                 .arena = s.memory.query(),
                 .interrupt = &s.peer.interrupt,
-                .catalog = &database.catalog,
+                .catalog = &s.tx.catalog,
                 .user = s.user,
                 .database = database_name,
                 .process_id = s.peer.key.process_id,
                 .extra_float_digits = @intCast(s.settings.getInteger("extra_float_digits")),
                 .escapes_bytea = std.mem.eql(u8, s.settings.getString("bytea_output"), "escape"),
             },
-            .catalog = &database.catalog,
-            .lock = &database.lock,
+            .tx = &s.tx,
             .search_path = s.settings.getString("search_path"),
             .is_read_only = s.settings.getBoolean("transaction_read_only"),
         };
@@ -559,12 +567,6 @@ const Session = struct {
         if (std.mem.eql(u8, min_level, "error")) return;
         if (notice.severity == .notice and std.mem.eql(u8, min_level, "warning")) return;
         try s.client().report(notice);
-    }
-
-    /// Until transactions cover tables, the user must know that a rollback does not.
-    fn warnOfTableChanges(s: *Session) statement_mod.Error!void {
-        if (!s.has_table_changes) return;
-        try s.sendNotice(transaction_block.warning(.feature_not_supported, "changes to tables are not rolled back yet"));
     }
 };
 

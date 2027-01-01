@@ -16,7 +16,7 @@ const TestClient = @import("scram.zig").TestClient;
 
 const io = testing.io;
 
-const Fixture = struct {
+pub const Fixture = struct {
     tmp: testing.TmpDir,
     config: Config,
     diag: Diagnostics,
@@ -29,7 +29,7 @@ const Fixture = struct {
     path_buffer: [std.fs.max_path_bytes]u8,
     path: []const u8,
 
-    fn init(f: *Fixture, access_rules: []const u8, settings: []const [2][]const u8) !void {
+    pub fn init(f: *Fixture, access_rules: []const u8, settings: []const [2][]const u8) !void {
         f.tmp = testing.tmpDir(.{});
         errdefer f.tmp.cleanup();
         f.config = .init(io, testing.allocator);
@@ -82,7 +82,7 @@ const Fixture = struct {
         f.is_running = false;
     }
 
-    fn deinit(f: *Fixture) void {
+    pub fn deinit(f: *Fixture) void {
         if (f.is_running) f.stop();
         f.database.close();
         f.diag.deinit();
@@ -94,7 +94,7 @@ const Fixture = struct {
         c.init(try (try net.UnixAddress.init(f.path)).connect(io));
     }
 
-    fn login(f: *Fixture, c: *Client) !void {
+    pub fn login(f: *Fixture, c: *Client) !void {
         try f.connect(c);
         errdefer c.close();
         try c.start(&.{ "user", "ann", "database", "postgres" });
@@ -103,7 +103,7 @@ const Fixture = struct {
 };
 
 /// Sends messages and turns the replies into short texts.
-const Client = struct {
+pub const Client = struct {
     stream: net.Stream,
     reader: net.Stream.Reader,
     writer: net.Stream.Writer,
@@ -112,14 +112,14 @@ const Client = struct {
     arena: std.heap.ArenaAllocator,
     key: [8]u8,
 
-    fn init(c: *Client, stream: net.Stream) void {
+    pub fn init(c: *Client, stream: net.Stream) void {
         c.stream = stream;
         c.reader = stream.reader(io, &c.read_buffer);
         c.writer = stream.writer(io, &c.write_buffer);
         c.arena = .init(testing.allocator);
     }
 
-    fn close(c: *Client) void {
+    pub fn close(c: *Client) void {
         c.stream.close(io);
         c.arena.deinit();
     }
@@ -138,7 +138,7 @@ const Client = struct {
         try w.flush();
     }
 
-    fn send(c: *Client, kind: u8, body: []const u8) !void {
+    pub fn send(c: *Client, kind: u8, body: []const u8) !void {
         const w = &c.writer.interface;
         try w.writeByte(kind);
         try w.writeInt(u32, @intCast(body.len + 4), .big);
@@ -158,7 +158,7 @@ const Client = struct {
     }
 
     /// Everything up to ReadyForQuery, or up to the end of the connection.
-    fn reply(c: *Client) ![]const u8 {
+    pub fn reply(c: *Client) ![]const u8 {
         var text: Io.Writer.Allocating = .init(c.arena.allocator());
         const w = &text.writer;
         while (true) {
@@ -209,7 +209,7 @@ const Client = struct {
         }
     }
 
-    fn query(c: *Client, text: []const u8) ![]const u8 {
+    pub fn query(c: *Client, text: []const u8) ![]const u8 {
         try c.send('Q', try std.mem.concat(c.arena.allocator(), u8, &.{ text, "\x00" }));
         return c.reply();
     }
@@ -285,9 +285,9 @@ test "tables survive restarts" {
         try c.expect("SET; DROP TABLE; RESET; I", "SET client_min_messages = warning; DROP TABLE IF EXISTS gone; RESET client_min_messages");
         try c.expect("BEGIN; ERROR 25006 E", "BEGIN READ ONLY; INSERT INTO t VALUES (3)");
         try c.expect("ROLLBACK; I", "ROLLBACK");
-        // Not what PostgreSQL does, so there is a warning.
-        try c.expect("BEGIN; UPDATE 1; WARNING 0A000 ROLLBACK; I", "BEGIN; UPDATE t SET b = 'y' WHERE a = 1; ROLLBACK");
-        try c.expect("UPDATE 1; WARNING 0A000 ERROR 22012 I", "UPDATE t SET a = 3 WHERE a = 2; SELECT 1 / 0");
+        try c.expect("BEGIN; UPDATE 1; ROLLBACK; I", "BEGIN; UPDATE t SET b = 'z' WHERE a = 1; ROLLBACK");
+        try c.expect("UPDATE 1; ERROR 22012 I", "UPDATE t SET a = 4 WHERE a = 2; SELECT 1 / 0");
+        try c.expect("BEGIN; UPDATE 1; UPDATE 1; COMMIT; I", "BEGIN; UPDATE t SET b = 'y' WHERE a = 1; UPDATE t SET a = 3 WHERE a = 2; COMMIT");
         try c.expect("SET; 1e+20 \\001 SELECT 1; I", "SET bytea_output = escape; SELECT 1e20::float8, '\\x01'::bytea");
     }
     for ([_]u64{ 0, 1 }) |expected| {

@@ -25,10 +25,10 @@ const Fixture = struct {
             .diag = &f.database.diag,
             .arena = f.arena.allocator(),
             .interrupt = undefined,
-            .catalog = &f.database.catalog,
+            .catalog = &f.database.tx.catalog,
             .database = "postgres",
         };
-        _ = try f.database.catalog.createTable(f.rt.diag, .{ .namespace = 2200, .name = "t", .columns = &.{
+        _ = try f.database.tx.catalog.createTable(f.rt.diag, .{ .namespace = 2200, .name = "t", .columns = &.{
             .{ .name = "a", .type_id = types.int4 },
             .{ .name = "b", .type_id = types.text },
             .{ .name = "c", .type_id = types.numeric, .type_modifier = (5 << 16 | 2) + 4 },

@@ -127,6 +127,11 @@ pub const definitions = [_]Definition{
 
     timeout("statement_timeout", 0, max_timeout, "Time a statement may run, 0 for no limit"),
     timeout("lock_timeout", 0, max_timeout, "Time a statement may wait for a lock, 0 for no limit"),
+    .{
+        .name = "deadlock_timeout",
+        .kind = .{ .integer = .{ .default = 1000, .min = 1, .max = max_timeout, .unit = .milliseconds } },
+        .description = "Time to wait for a lock before looking for a deadlock",
+    },
     timeout("idle_session_timeout", 0, max_timeout, "Time a session may be idle, 0 for no limit"),
     timeout("idle_in_transaction_session_timeout", 0, max_timeout, "Time a session may be idle in a transaction, 0 for no limit"),
     timeout("transaction_timeout", 0, 0, "Time a transaction may take; only 0, no limit, is supported"),

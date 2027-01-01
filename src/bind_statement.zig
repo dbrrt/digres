@@ -11,6 +11,7 @@ const catalog = @import("catalog.zig");
 const Relation = catalog.Relation;
 const rows = @import("catalog_rows.zig");
 const SqlError = @import("diag.zig").Error;
+const LockMode = @import("locks.zig").Mode;
 const max_attributes = @import("tuple.zig").max_attributes;
 const type_names = @import("type_names.zig");
 const types = @import("resolve.zig").types;
@@ -29,7 +30,6 @@ pub fn insert(b: *Binder, i: *const ast.Insert) SqlError!bound.Insert {
     _ = try bind_query.scan(b, &.{ .name = i.table, .alias = if (i.alias) |alias| .{ .name = alias } else null }, relation, false);
     b.first_table = 1;
     b.row_width = 0;
-    b.has_scans = false;
 
     // Places of the columns that get a value.
     var columns: std.ArrayList(usize) = .empty;
@@ -154,7 +154,7 @@ pub fn delete(b: *Binder, d: *const ast.Delete) SqlError!bound.Delete {
 }
 
 fn changedRelation(b: *Binder, name: ast.Name) SqlError!*Relation {
-    const relation = try bind_query.findRelation(b, name);
+    const relation = try bind_query.findRelation(b, name, .row_exclusive, true);
     if (relation.isCatalog()) return deniedCatalog(b, relation);
     return relation;
 }
@@ -214,6 +214,8 @@ pub fn createTable(b: *Binder, c: *const ast.CreateTable) SqlError!bound.CreateT
         b.rt.diag.setDetail("System catalog modifications are currently disallowed.", .{});
         return err;
     }
+    // Also keeps a type from getting the name.
+    try b.rt.catalog.tx.lockName(b.rt.diag, namespace, name);
     if (b.rt.catalog.findRelation(namespace, name) != null) {
         if (c.if_not_exists) return .{ .exists = name };
         return b.rt.diag.fail(.duplicate_table, "relation \"{s}\" already exists", .{name});
@@ -272,7 +274,7 @@ pub fn dropTable(b: *Binder, d: *const ast.Drop) SqlError!bound.DropTable {
     var skipped: std.ArrayList([]const u8) = .empty;
     for (d.objects) |object| {
         const name = object.name;
-        if (findDropped(b, name) catch |err| {
+        if (openTable(b, name, .access_exclusive, true) catch |err| {
             const report = b.rt.diag.report.?;
             if (!d.if_exists or report.state != .invalid_schema_name) return err;
             const message = std.fmt.allocPrint(b.arena(), "{s}, skipping", .{report.message}) catch return b.rt.diag.outOfMemory();
@@ -292,13 +294,54 @@ pub fn dropTable(b: *Binder, d: *const ast.Drop) SqlError!bound.DropTable {
     return .{ .relations = relations.items, .skipped = skipped.items };
 }
 
-fn findDropped(b: *Binder, name: ast.Name) SqlError!?*Relation {
+/// For statements whose errors don't tell where the name is.
+fn openTable(b: *Binder, name: ast.Name, mode: LockMode, waits: bool) SqlError!?*Relation {
     const c = b.rt.catalog;
-    if (name.parts.len == 1) {
-        return bind_query.findRelation(b, name) catch |err| if (b.rt.diag.report.?.state == .undefined_table) null else err;
-    }
+    if (name.parts.len == 1) return bind_query.findRelation(b, name, mode, waits) catch |err| {
+        const report = &b.rt.diag.report.?;
+        if (report.state == .undefined_table) return null;
+        report.position = null;
+        return err;
+    };
     try bind_query.checkDatabase(b, name);
     const schema = name.parts[name.parts.len - 2];
     const namespace = c.findNamespace(schema) orelse return b.rt.diag.fail(.invalid_schema_name, "schema \"{s}\" does not exist", .{schema});
-    return c.findRelation(namespace, name.last());
+    return c.tx.openRelation(b.rt.diag, namespace, name.last(), mode, waits);
+}
+
+fn requireTable(b: *Binder, name: ast.Name, mode: LockMode, waits: bool) SqlError!*Relation {
+    return try openTable(b, name, mode, waits) orelse
+        b.rt.diag.fail(.undefined_table, "relation \"{s}\" does not exist", .{try b.joined(name.parts)});
+}
+
+/// Locks them right away.
+pub fn lockTables(b: *Binder, l: *const ast.LockTable) SqlError!void {
+    var buffer: [32]u8 = undefined;
+    const mode_name = buffer[0..l.mode.len];
+    _ = std.mem.replace(u8, l.mode, " ", "_", mode_name);
+    const mode = std.meta.stringToEnum(LockMode, mode_name).?;
+    for (l.tables) |table| _ = try requireTable(b, table.name, mode, !l.nowait);
+}
+
+/// The tables that VACUUM has to work on.
+pub fn vacuumed(b: *Binder, v: *const ast.Vacuum) SqlError![]const catalog.TableName {
+    if (v.analyze_only) return b.rt.diag.fail(.feature_not_supported, "ANALYZE is not supported yet", .{});
+    for (v.options) |option| {
+        const known = [_][]const u8{ "full", "freeze", "verbose", "analyze" };
+        for (known) |name| {
+            if (std.mem.eql(u8, name, option.name)) break;
+        } else return b.failAt(.syntax_error, option.pos, "unrecognized VACUUM option \"{s}\"", .{option.name});
+        // Ids of transactions never run out, so there is nothing to freeze.
+        if (!std.mem.eql(u8, option.name, "freeze")) return b.unsupported(option.pos, "this option of VACUUM");
+    }
+    if (v.tables.len == 0) return b.rt.catalog.allTables(b.arena()) catch b.rt.diag.outOfMemory();
+    const names = try b.rt.alloc(catalog.TableName, v.tables.len);
+    for (v.tables, names) |table, *name| {
+        if (table.columns.len > 0) {
+            return b.rt.diag.fail(.feature_not_supported, "ANALYZE option must be specified when a column list is provided", .{});
+        }
+        const class = (try requireTable(b, table.name, .access_share, true)).class;
+        name.* = .{ .namespace = class.relnamespace, .name = class.relname };
+    }
+    return names;
 }

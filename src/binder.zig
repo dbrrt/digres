@@ -86,7 +86,9 @@ pub const Binder = struct {
     row_width: u32 = 0,
     place: Place = .targets,
     aggregates: std.ArrayList(bound.Aggregate) = .empty,
-    has_scans: bool = false,
+    /// What FOR UPDATE and the like say, and the tables that they apply to.
+    locking: []const ast.Locking = &.{},
+    locked: std.ArrayList(bound.LockedTable) = .empty,
 
     pub fn arena(b: *const Binder) Allocator {
         return b.rt.arena;

@@ -371,6 +371,11 @@ pub const Transactions = struct {
 
     // Snapshots
 
+    /// One that sees nothing yet. `own` must stay where it is.
+    pub fn emptySnapshot(t: *const Transactions, own: *const std.ArrayList(Xid)) Snapshot {
+        return .{ .log = &t.log, .xmin = 0, .xmax = 0, .own = own };
+    }
+
     /// Takes a new snapshot in the place of the old one. It is registered until `release`.
     pub fn take(t: *Transactions, s: *Snapshot) Allocator.Error!void {
         t.mutex.lockUncancelable(t.io);
@@ -392,6 +397,24 @@ pub const Transactions = struct {
         s.is_registered = false;
     }
 
+    /// Whether a row exists for transactions that start now.
+    pub fn isLive(t: *Transactions, row: Header) bool {
+        return t.status(row.xmin) == .committed and (row.xmax == 0 or t.status(row.xmax) != .committed);
+    }
+
+    /// Whether nobody can see a row, now or later. `oldest` is an earlier `horizon`.
+    pub fn isDead(t: *Transactions, row: Header, oldest: Xid) bool {
+        if (t.status(row.xmin) == .aborted) return true;
+        return row.xmax != 0 and row.xmax < oldest and t.status(row.xmax) == .committed;
+    }
+
+    /// Snapshots that exist now have no `xmin` above this.
+    pub fn nextXid(t: *Transactions) Xid {
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        return t.next;
+    }
+
     /// A row that was deleted by a transaction below this is invisible to all, now and later.
     pub fn horizon(t: *Transactions) Xid {
         t.mutex.lockUncancelable(t.io);
@@ -408,17 +431,13 @@ pub const Transactions = struct {
 
 const testing = std.testing;
 
-fn testSnapshot(t: *Transactions, own: *const std.ArrayList(Xid)) Snapshot {
-    return .{ .log = &t.log, .xmin = 0, .xmax = 0, .own = own };
-}
-
 test "the oldest snapshot is tracked" {
     var t: Transactions = .init(testing.io, testing.allocator, null);
     defer t.deinit();
     const none: std.ArrayList(Xid) = .empty;
-    var a = testSnapshot(&t, &none);
+    var a = t.emptySnapshot(&none);
     defer a.active.deinit(testing.allocator);
-    var b = testSnapshot(&t, &none);
+    var b = t.emptySnapshot(&none);
     defer b.active.deinit(testing.allocator);
 
     try testing.expectEqual(first_xid, t.horizon());
@@ -456,7 +475,7 @@ test "visibility depends on both ends of a row" {
     try own.append(testing.allocator, own_xid);
     try t.commit(&.{committed});
     t.abort(&.{aborted});
-    var s = testSnapshot(&t, &own);
+    var s = t.emptySnapshot(&own);
     defer s.active.deinit(testing.allocator);
     try t.take(&s);
     defer t.release(&s);

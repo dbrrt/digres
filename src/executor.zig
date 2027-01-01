@@ -8,13 +8,19 @@ const bound = @import("bound.zig");
 const Plan = bound.Plan;
 const catalog = @import("catalog.zig");
 const Evaluator = @import("eval.zig").Evaluator;
+const conflicts = @import("row_conflicts.zig");
 const heap = @import("heap.zig");
+const max_item_len = @import("page.zig").max_item_len;
 const rows = @import("rows.zig");
 const SqlError = @import("diag.zig").Error;
 const storageOf = @import("binder.zig").storageOf;
 const tuple = @import("tuple.zig");
+const TupleId = tuple.TupleId;
 const value = @import("value.zig");
 const Value = value.Value;
+
+/// The only row that a scan gives, in place of those of the snapshot.
+pub const Replacement = struct { table: u32, id: TupleId, bytes: []const u8 };
 
 /// A running plan. Must not move after `init`.
 pub const Executor = struct {
@@ -22,6 +28,8 @@ pub const Executor = struct {
     /// Holds the nodes and what they collect.
     arena: ArenaAllocator,
     root: *Node,
+    /// To look again at rows that have changed meanwhile.
+    replacements: []const Replacement = &.{},
     steps: u32 = 0,
 
     /// `plan` and `rt` outlive the executor. `gpa` is where the memory limit of a query applies.
@@ -60,7 +68,7 @@ pub const Executor = struct {
         }
         n.row = switch (plan.node) {
             .values, .scan, .join, .project, .aggregate => try arena.alloc(Value, plan.width),
-            .filter, .distinct, .sort, .limit => &.{},
+            .filter, .distinct, .sort, .limit, .lock => &.{},
         };
         return n;
     }
@@ -97,7 +105,11 @@ const Node = struct {
     };
 
     const Scan = struct {
-        rows: heap.Scan,
+        rows: union(enum) {
+            stored: heap.Scan,
+            /// Null once it was given.
+            replaced: ?heap.Scan.Row,
+        },
         attributes: []const tuple.Attribute,
         storages: []const value.Storage,
     };
@@ -125,6 +137,7 @@ const Node = struct {
             .distinct => |distinct| n.nextDistinct(distinct.types),
             .sort => |sort| n.nextSorted(sort.keys),
             .limit => |limit| n.nextLimited(limit.limit, limit.offset),
+            .lock => |locking| n.nextLocked(locking.input, locking.tables),
         };
     }
 
@@ -155,10 +168,16 @@ const Node = struct {
 
     fn nextScanned(n: *Node, plan: Plan.Scan) SqlError!?[]const Value {
         const diag = n.x.rt.diag;
-        if (n.state == .start) n.state = .{ .scan = try n.startScan(plan.relation) };
+        if (n.state == .start) n.state = .{ .scan = try n.startScan(plan) };
         const s = n.state.scan;
         try n.x.step();
-        const item = (s.rows.next() catch |err| return catalog.storageFailure(diag, err)) orelse return null;
+        const item = switch (s.rows) {
+            .stored => |*stored| (stored.next() catch |err| return catalog.storageFailure(diag, err)) orelse return null,
+            .replaced => |*replaced| item: {
+                defer replaced.* = null;
+                break :item replaced.* orelse return null;
+            },
+        };
         var reader = tuple.Reader.init(item.bytes) catch |err| return catalog.storageFailure(diag, err);
         for (s.attributes, s.storages, n.row[0..s.storages.len]) |attribute, storage, *result| {
             result.* = storage.decode(reader.next(attribute) catch |err| return catalog.storageFailure(diag, err));
@@ -167,13 +186,16 @@ const Node = struct {
         return n.row;
     }
 
-    fn startScan(n: *Node, relation: *const catalog.Relation) SqlError!*Scan {
+    fn startScan(n: *Node, plan: Plan.Scan) SqlError!*Scan {
         const diag = n.x.rt.diag;
         const arena = n.x.arena.allocator();
         const s = arena.create(Scan) catch return diag.outOfMemory();
-        const layout = Layout.of(arena, n.x.rt.catalog, relation) catch return diag.outOfMemory();
+        const layout = Layout.of(arena, n.x.rt.catalog, plan.relation) catch return diag.outOfMemory();
         s.* = .{
-            .rows = relation.heap.scan() catch |err| return catalog.storageFailure(diag, err),
+            .rows = for (n.x.replacements) |r| {
+                if (r.table == plan.table and plan.has_id) break .{ .replaced = .{ .id = r.id, .bytes = r.bytes } };
+            } else .{ .stored = plan.relation.heap.scan(&n.x.rt.catalog.tx.snapshot) catch |err|
+                return catalog.storageFailure(diag, err) },
             .attributes = layout.attributes,
             .storages = layout.storages,
         };
@@ -331,6 +353,36 @@ const Node = struct {
             left.* -= 1;
         }
         return input.next();
+    }
+
+    /// A row that another transaction changed is computed again from its newest version, and is
+    /// left out if it does not fit any more.
+    fn nextLocked(n: *Node, input: *const Plan, tables: []const bound.LockedTable) SqlError!?[]const Value {
+        const rt = n.x.rt;
+        next: while (try n.inputs[0].?.next()) |row| {
+            n.startRow();
+            const replacements = try rt.alloc(Replacement, tables.len);
+            var has_changed = false;
+            for (tables, replacements) |table, *replacement| {
+                const id: TupleId = .fromInt(row[table.index].int);
+                const locked = try conflicts.lock(rt, table.relation, id, table.mode, table.wait) orelse continue :next;
+                replacement.* = .{ .table = table.table, .id = locked, .bytes = &.{} };
+                if (!std.meta.eql(id, locked)) has_changed = true;
+            }
+            if (!has_changed) return row;
+
+            for (tables, replacements) |table, *replacement| {
+                const copy = rt.arena.create([max_item_len]u8) catch return rt.diag.outOfMemory();
+                replacement.bytes = try conflicts.fetch(rt, table.relation, replacement.id, copy);
+            }
+            var again: Executor = undefined;
+            try again.init(n.x.arena.child_allocator, rt, input);
+            defer again.deinit();
+            again.replacements = replacements;
+            const new = try again.next() orelse continue;
+            return rows.copy(rt.arena, new) catch rt.diag.outOfMemory();
+        }
+        return null;
     }
 
     fn rowCount(n: *Node, expr: ?*const bound.Expr, comptime state: @import("diag.zig").SqlState, comptime name: []const u8) SqlError!?u64 {

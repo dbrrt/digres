@@ -1,5 +1,8 @@
 //! Rows of a table, in no order, on slotted pages.
 //!
+//! A changed row is a new one: the old version stays for those who may still see it, until
+//! `vacuum`. Its header tells who deleted it, and where the next version is.
+//!
 //! Every change goes through `apply`, now and in recovery. Free space maps are not logged.
 
 const std = @import("std");
@@ -11,7 +14,14 @@ const FreeSpaceMap = @import("free_space.zig").FreeSpaceMap;
 const page_log = @import("page_log.zig");
 const Relation = @import("page_store.zig").Relation;
 const wal_mod = @import("wal.zig");
+const Locks = @import("locks.zig").Locks;
+const LockMode = @import("locks.zig").Mode;
+const Snapshot = @import("transactions.zig").Snapshot;
+const Transaction = @import("transaction.zig").Transaction;
+const Transactions = @import("transactions.zig").Transactions;
+const Header = @import("tuple.zig").Header;
 const TupleId = @import("tuple.zig").TupleId;
+const Xid = @import("transactions.zig").Xid;
 
 /// Stored in the page header.
 pub const PageKind = enum(u8) {
@@ -21,18 +31,37 @@ pub const PageKind = enum(u8) {
 
 pub const Error = buffer_pool.Error || error{TupleTooLong};
 
-/// Kinds of log records of `Resource.heap`. The data is the slot and the new row.
+/// Kinds of log records of `Resource.heap`. The data is a slot and more.
 const Change = enum(u8) {
+    /// The row follows.
     insert = 1,
     delete = 2,
-    /// By one of the same length.
-    replace = 3,
+    /// A new header follows.
+    mark = 3,
+    /// More slots follow.
+    delete_all = 4,
 };
 
-/// Kinds of log records of `Resource.relation`. The payload is the relation.
+/// Why a transaction can't change a row now, or not at all.
+pub const Obstacle = union(enum) {
+    missing,
+    /// The transaction changed it itself.
+    own,
+    /// Another transaction changed it, and has not ended.
+    active: Xid,
+    /// Another transaction holds a lock on it.
+    locked,
+    deleted,
+    /// There is a newer version.
+    updated: TupleId,
+};
+
+/// Kinds of log records of `Resource.relation`. The payload is the relation, and for `truncate`
+/// the number of pages that stay.
 pub const FileChange = enum(u8) {
     create = 1,
     drop = 2,
+    truncate = 3,
 };
 
 pub const Heap = struct {
@@ -94,10 +123,18 @@ pub const Heap = struct {
                 if (page.item(slot) == null) return error.Corrupt;
                 page.delete(slot);
             },
-            .replace => {
+            .mark => {
                 const old = page.itemMut(slot) orelse return error.Corrupt;
-                if (old.len != tuple.len) return error.Corrupt;
-                @memcpy(old, tuple);
+                if (old.len < Header.len or tuple.len != Header.len) return error.Corrupt;
+                @memcpy(old[0..Header.len], tuple);
+            },
+            .delete_all => {
+                try apply(page, .delete, slot, "");
+                if (tuple.len % 2 != 0) return error.Corrupt;
+                var at: usize = 0;
+                while (at < tuple.len) : (at += 2) {
+                    try apply(page, .delete, std.mem.readInt(u16, tuple[at..][0..2], .little), "");
+                }
             },
         }
     }
@@ -156,7 +193,114 @@ pub const Heap = struct {
         return copy[0..item.len];
     }
 
-    /// Removes a row and its space. Returns false if there is none.
+    /// Why this transaction can't change the row now, if anything.
+    pub fn obstacle(heap: Heap, tx: *Transaction, id: TupleId) Error!?Obstacle {
+        const buffer = try heap.pool.get(.{ .relation = heap.relation, .block = id.block }, .shared);
+        defer buffer.release();
+        const item = buffer.page().item(id.slot) orelse return .missing;
+        return obstacleIn(tx, try .decode(item), id);
+    }
+
+    fn obstacleIn(tx: *Transaction, header: Header, id: TupleId) ?Obstacle {
+        if (header.xmax == 0) return null;
+        if (tx.snapshot.isOwn(header.xmax)) return .own;
+        return switch (tx.transactions.status(header.xmax)) {
+            .aborted => null,
+            .active => .{ .active = header.xmax },
+            .committed => if (std.meta.eql(header.next, id)) .deleted else .{ .updated = header.next },
+        };
+    }
+
+    /// Marks a row as deleted by this transaction, which has the id `xid`, or as replaced by the
+    /// version `next`. Returns what is in the way, if anything. `mode` is the lock on the row that
+    /// such a change needs; it is not taken, because the mark serves as one.
+    pub fn mark(heap: Heap, tx: *Transaction, xid: Xid, id: TupleId, next: ?TupleId, mode: LockMode) Error!?Obstacle {
+        const buffer = try heap.pool.get(.{ .relation = heap.relation, .block = id.block }, .exclusive);
+        defer buffer.release();
+        const item = buffer.page().item(id.slot) orelse return .missing;
+        var header: Header = try .decode(item);
+        if (obstacleIn(tx, header, id)) |found| return found;
+        if (tx.locks.isRowLocked(&tx.owner, heap.relation.id, id, mode)) return .locked;
+        header.xmax = xid;
+        header.cmax = tx.command;
+        header.next = next orelse id;
+        var bytes: [Header.len]u8 = undefined;
+        header.encode(&bytes);
+        try change(buffer, .mark, id.slot, &bytes);
+        return null;
+    }
+
+    /// Removes rows that nobody can see any more. Returns how many.
+    pub fn vacuum(heap: Heap, transactions: *Transactions) Error!u64 {
+        const horizon = transactions.horizon();
+        var count: u64 = 0;
+        const blocks = try heap.pool.store.blockCount(heap.relation);
+        for (0..blocks) |block| count += try heap.vacuumPage(transactions, horizon, @intCast(block));
+        return count;
+    }
+
+    /// `horizon` is from `Transactions.horizon`.
+    pub fn vacuumPage(heap: Heap, transactions: *Transactions, horizon: Xid, block: u32) Error!u64 {
+        var slots: [page_mod.size / 4]u8 = undefined;
+        var len: usize = 0;
+        const free = free: {
+            const buffer = try heap.pool.get(.{ .relation = heap.relation, .block = block }, .exclusive);
+            defer buffer.release();
+            const page = buffer.page();
+            if (!page.isNew()) {
+                for (0..page.slotCount()) |slot| {
+                    const item = page.item(@intCast(slot)) orelse continue;
+                    if (!transactions.isDead(try .decode(item), horizon)) continue;
+                    if (len == slots.len) break;
+                    std.mem.writeInt(u16, slots[len..][0..2], @intCast(slot), .little);
+                    len += 2;
+                }
+                if (len > 0) try change(buffer, .delete_all, std.mem.readInt(u16, slots[0..2], .little), slots[2..len]);
+                break :free buffer.page().freeSpace();
+            }
+            break :free page_mod.max_item_len;
+        };
+        heap.noteFreeSpace(block, free);
+        return len / 2;
+    }
+
+    /// Gives back the empty pages at the end. Nobody else may use the table. Returns how many
+    /// pages are left.
+    pub fn truncate(heap: Heap) Error!u32 {
+        var blocks = try heap.pool.store.blockCount(heap.relation);
+        const before = blocks;
+        while (blocks > 0) : (blocks -= 1) {
+            const buffer = try heap.pool.get(.{ .relation = heap.relation, .block = blocks - 1 }, .shared);
+            defer buffer.release();
+            const page = buffer.page();
+            if (page.isNew()) continue;
+            const is_used = for (0..page.slotCount()) |slot| {
+                if (page.item(@intCast(slot)) != null) break true;
+            } else false;
+            if (is_used) break;
+        }
+        if (blocks == before) return blocks;
+        heap.pool.files_mutex.lockUncancelable(heap.pool.io);
+        defer heap.pool.files_mutex.unlock(heap.pool.io);
+        if (heap.pool.wal) |wal| {
+            var payload: [8]u8 = undefined;
+            std.mem.writeInt(u32, payload[0..4], heap.relation.id, .little);
+            std.mem.writeInt(u32, payload[4..8], blocks, .little);
+            const range = try wal.append(.relation, @intFromEnum(FileChange.truncate), &payload);
+            try wal.flush(range.end);
+        }
+        try heap.redoTruncate(blocks);
+        return blocks;
+    }
+
+    pub fn redoTruncate(heap: Heap, blocks: u32) Error!void {
+        if (try heap.pool.store.blockCount(heap.relation) <= blocks) return;
+        heap.pool.discard(heap.relation, blocks);
+        try heap.pool.store.resize(heap.relation, blocks);
+        try heap.free_space.truncate(blocks);
+    }
+
+    /// Removes a row and its space, whoever may see it. Returns false if there is none.
     pub fn delete(heap: Heap, id: TupleId) Error!bool {
         const free = free: {
             const buffer = try heap.pool.get(.{ .relation = heap.relation, .block = id.block }, .exclusive);
@@ -174,32 +318,17 @@ pub const Heap = struct {
         heap.free_space.set(block, free) catch {};
     }
 
-    /// Replaces a row, which may move. Returns null if there is none.
-    pub fn update(heap: Heap, id: TupleId, tuple: []const u8) Error!?TupleId {
-        if (tuple.len > page_mod.max_item_len) return error.TupleTooLong;
-        {
-            const buffer = try heap.pool.get(.{ .relation = heap.relation, .block = id.block }, .exclusive);
-            defer buffer.release();
-            const old = buffer.page().item(id.slot) orelse return null;
-            if (old.len == tuple.len) {
-                try change(buffer, .replace, id.slot, tuple);
-                return id;
-            }
-        }
-        const new = try heap.insert(tuple);
-        _ = try heap.delete(id);
-        return new;
-    }
-
-    pub fn scan(heap: Heap) Error!Scan {
-        return .{ .heap = heap, .blocks = try heap.pool.store.blockCount(heap.relation) };
+    /// Reads the rows that the snapshot has, or all that are stored.
+    pub fn scan(heap: Heap, snapshot: ?*const Snapshot) Error!Scan {
+        return .{ .heap = heap, .snapshot = snapshot, .blocks = try heap.pool.store.blockCount(heap.relation) };
     }
 };
 
-/// Reads all rows, a page at a time. It holds no page between calls. Rows that are added or
-/// changed during the scan may or may not be seen.
+/// Reads rows a page at a time. It holds no page between calls. Without a snapshot, rows that are
+/// added or changed during the scan may or may not be seen.
 pub const Scan = struct {
     heap: Heap,
+    snapshot: ?*const Snapshot,
     blocks: u32,
     next_block: u32 = 0,
     slot: u16 = 0,
@@ -215,6 +344,7 @@ pub const Scan = struct {
                 const slot = s.slot;
                 s.slot += 1;
                 const bytes = s.page.item(slot) orelse continue;
+                if (s.snapshot) |snapshot| if (!snapshot.isVisible(try .decode(bytes))) continue;
                 return .{ .id = .{ .block = s.next_block - 1, .slot = slot }, .bytes = bytes };
             }
             if (s.next_block == s.blocks) return null;
@@ -260,10 +390,6 @@ test "random operations match a model" {
         const id = model.keys()[random.uintLessThan(usize, model.count())];
         if (choice < 7) {
             try testing.expectEqualSlices(u8, model.get(id).?, (try heap.fetch(id, &copy)).?);
-        } else if (choice < 8) {
-            const moved = (try heap.update(id, new)).?;
-            _ = model.swapRemove(id);
-            try model.put(arena.allocator(), moved, new);
         } else {
             try testing.expect(try heap.delete(id));
             try testing.expect(!try heap.delete(id));
@@ -271,7 +397,7 @@ test "random operations match a model" {
         }
     }
 
-    var scan = try heap.scan();
+    var scan = try heap.scan(null);
     var seen: usize = 0;
     while (try scan.next()) |row| : (seen += 1) {
         try testing.expectEqualSlices(u8, model.get(row.id).?, row.bytes);

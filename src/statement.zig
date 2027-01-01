@@ -9,90 +9,92 @@ const bind_query = @import("bind_query.zig");
 const bind_statement = @import("bind_statement.zig");
 const Binder = @import("binder.zig").Binder;
 const bound = @import("bound.zig");
-const Catalog = @import("catalog.zig").Catalog;
 const changes = @import("changes.zig");
 const Column = @import("protocol.zig").Column;
 const Executor = @import("executor.zig").Executor;
-const Lsn = @import("page.zig").Lsn;
 const registry = @import("type_registry.zig");
 const SqlError = @import("diag.zig").Error;
-const storageFailure = @import("catalog.zig").storageFailure;
+const Transaction = @import("transaction.zig").Transaction;
 const type_names = @import("type_names.zig");
+const vacuum = @import("vacuum.zig");
 const value = @import("value.zig");
 
 pub const Error = SqlError || Io.Writer.Error;
 
 /// What a statement needs from its session.
 pub const Context = struct {
-    io: Io,
     /// Where the memory limit of a query applies.
     gpa: Allocator,
     /// `arena` lasts as long as the statement.
     rt: value.Runtime,
-    catalog: *Catalog,
-    /// Statements that change tables or the catalog run alone.
-    lock: *Io.RwLock,
+    tx: *Transaction,
     /// As in the setting.
     search_path: []const u8,
     is_read_only: bool = false,
 };
 
 /// Returns the command tag, allocated in the arena. `client` has the functions `rowDescription`,
-/// `dataRow` and `report` of `protocol.Backend`.
+/// `dataRow` and `report` of `protocol.Backend`. After an error, the transaction or its last
+/// savepoint has to be rolled back.
 pub fn run(c: *Context, client: anytype, kind: ast.Statement.Kind, source: []const u8) Error![]const u8 {
-    var end: Lsn = 0;
-    const result = try execute(c, client, kind, source, &end);
-    // Without the lock, so that others can join this flush. Reads wait too: what they saw may not
-    // be durable yet.
-    if (c.catalog.pool.wal) |wal| wal.flush(end) catch |err| return storageFailure(c.rt.diag, err);
+    try c.tx.startStatement(c.rt.diag);
+    const result = try execute(c, client, kind, source);
+    c.tx.endStatement();
     return result;
 }
 
-/// Sets `end` to the end of the log that the result depends on.
-fn execute(c: *Context, client: anytype, kind: ast.Statement.Kind, source: []const u8, end: *Lsn) Error![]const u8 {
-    const is_change = kind != .select;
-    if (is_change and c.is_read_only) {
-        return c.rt.diag.fail(.read_only_sql_transaction, "cannot execute {s} in a read-only transaction", .{switch (kind) {
-            .insert => "INSERT",
-            .update => "UPDATE",
-            .delete => "DELETE",
-            .create_table => "CREATE TABLE",
-            .drop => "DROP TABLE",
-            else => unreachable,
-        }});
-    }
-    while (!if (is_change) c.lock.tryLock(c.io) else c.lock.tryLockShared(c.io)) {
-        try c.rt.interrupt.sleep(c.rt.diag, .fromMilliseconds(1));
-    }
-    var is_locked = true;
-    defer if (is_locked) {
-        if (c.catalog.pool.wal) |wal| end.* = wal.end();
-        if (is_change) c.lock.unlock(c.io) else c.lock.unlockShared(c.io);
-    };
+fn requireWritable(c: *const Context, what: []const u8) SqlError!void {
+    if (!c.is_read_only) return;
+    return c.rt.diag.fail(.read_only_sql_transaction, "cannot execute {s} in a read-only transaction", .{what});
+}
 
+fn execute(c: *Context, client: anytype, kind: ast.Statement.Kind, source: []const u8) Error![]const u8 {
+    switch (kind) {
+        .insert => try requireWritable(c, "INSERT"),
+        .update => try requireWritable(c, "UPDATE"),
+        .delete => try requireWritable(c, "DELETE"),
+        .create_table => try requireWritable(c, "CREATE TABLE"),
+        .drop => try requireWritable(c, "DROP TABLE"),
+        else => {},
+    }
     const arena = c.rt.arena;
     const diag = c.rt.diag;
-    const search_path = type_names.searchPath(arena, c.catalog, c.search_path, c.rt.user) catch return diag.outOfMemory();
-    c.rt.schema = if (search_path.len > 0) c.catalog.namespaceName(search_path[0]) else null;
+    const catalog = &c.tx.catalog;
+    const search_path = type_names.searchPath(arena, catalog, c.search_path, c.rt.user) catch return diag.outOfMemory();
+    c.rt.schema = if (search_path.len > 0) catalog.namespaceName(search_path[0]) else null;
     var b: Binder = .{ .rt = &c.rt, .source = source, .search_path = search_path };
     switch (kind) {
         .select => |select| {
             const query = try bind_query.select(&b, select, false);
             const columns = try describe(c, query.outputs);
-            // Something like `pg_sleep` need not keep others waiting.
-            if (!query.has_scans) {
-                c.lock.unlockShared(c.io);
-                is_locked = false;
-            }
+            if (query.locks_rows) try requireWritable(c, switch (select.locking[0].strength) {
+                .update => "SELECT FOR UPDATE",
+                .no_key_update => "SELECT FOR NO KEY UPDATE",
+                .share => "SELECT FOR SHARE",
+                .key_share => "SELECT FOR KEY SHARE",
+            });
+            try c.tx.refreshSnapshot(diag);
             try client.rowDescription(columns);
             return tag(c, "SELECT {d}", try sendRows(c, client, &query));
         },
-        .insert => |insert| return tag(c, "INSERT 0 {d}", try changes.insert(c.gpa, &c.rt, &try bind_statement.insert(&b, insert))),
-        .update => |update| return tag(c, "UPDATE {d}", try changes.update(c.gpa, &c.rt, &try bind_statement.update(&b, update))),
-        .delete => |delete| return tag(c, "DELETE {d}", try changes.delete(c.gpa, &c.rt, &try bind_statement.delete(&b, delete))),
+        .insert => |insert| {
+            const statement = try bind_statement.insert(&b, insert);
+            try c.tx.refreshSnapshot(diag);
+            return tag(c, "INSERT 0 {d}", try changes.insert(c.gpa, &c.rt, &statement));
+        },
+        .update => |update| {
+            const statement = try bind_statement.update(&b, update);
+            try c.tx.refreshSnapshot(diag);
+            return tag(c, "UPDATE {d}", try changes.update(c.gpa, &c.rt, &statement));
+        },
+        .delete => |delete| {
+            const statement = try bind_statement.delete(&b, delete);
+            try c.tx.refreshSnapshot(diag);
+            return tag(c, "DELETE {d}", try changes.delete(c.gpa, &c.rt, &statement));
+        },
         .create_table => |create| {
             switch (try bind_statement.createTable(&b, create)) {
-                .new => |new| _ = try c.catalog.createTable(diag, new),
+                .new => |new| _ = try catalog.createTable(diag, new),
                 .exists => |name| try client.report(.{
                     .severity = .notice,
                     .state = .duplicate_table,
@@ -104,8 +106,16 @@ fn execute(c: *Context, client: anytype, kind: ast.Statement.Kind, source: []con
         .drop => |drop| {
             const dropped = try bind_statement.dropTable(&b, drop);
             for (dropped.skipped) |message| try client.report(.{ .severity = .notice, .state = .successful_completion, .message = message });
-            for (dropped.relations) |relation| try c.catalog.dropTable(diag, relation);
+            for (dropped.relations) |relation| try catalog.dropTable(diag, relation);
             return "DROP TABLE";
+        },
+        .lock => |lock| {
+            try bind_statement.lockTables(&b, &lock);
+            return "LOCK TABLE";
+        },
+        .vacuum => |v| {
+            try vacuum.run(&c.rt, try bind_statement.vacuumed(&b, v));
+            return "VACUUM";
         },
         else => unreachable,
     }
@@ -119,7 +129,7 @@ fn describe(c: *Context, outputs: []const bound.Output) SqlError![]const Column 
     const columns = try c.rt.alloc(Column, outputs.len);
     for (outputs, columns) |output, *column| {
         if (registry.typeByOid(output.type_id) == null) {
-            const name = type_names.format(c.rt.arena, c.catalog, output.type_id) catch return c.rt.diag.outOfMemory();
+            const name = type_names.format(c.rt.arena, &c.tx.catalog, output.type_id) catch return c.rt.diag.outOfMemory();
             return c.rt.diag.fail(.feature_not_supported, "output of type {s} is not supported yet", .{name});
         }
         column.* = .{
@@ -127,7 +137,7 @@ fn describe(c: *Context, outputs: []const bound.Output) SqlError![]const Column 
             .table_id = output.table_id,
             .attribute = output.attribute,
             .type_id = output.type_id,
-            .type_len = c.catalog.typeOf(output.type_id).?.typlen,
+            .type_len = c.tx.catalog.typeOf(output.type_id).?.typlen,
             .type_modifier = output.modifier,
         };
     }

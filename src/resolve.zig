@@ -505,7 +505,7 @@ const Matrix = struct {
 
     fn resolver(m: *Matrix) Resolver {
         _ = m.arena.reset(.retain_capacity);
-        return .{ .catalog = &m.f.catalog, .arena = m.arena.allocator() };
+        return .{ .catalog = &m.f.tx.catalog, .arena = m.arena.allocator() };
     }
 
     fn check(m: *Matrix, line: []const u8, right: Oid, expected: []const u8, chosen: anyerror!Oid) !void {

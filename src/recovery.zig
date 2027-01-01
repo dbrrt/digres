@@ -1,8 +1,7 @@
 //! Brings the pages in storage up to the end of the log after a crash.
 //!
-//! A statement that was running during the crash may be found in part: until there are
-//! transactions, nothing takes its first changes back. The catalog copes with its own (see
-//! `Catalog.removeLeftovers`).
+//! Transactions that were running during the crash never committed, so nobody sees their rows.
+//! Files of tables that they created are left to `removeLeftovers` of the catalog.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -30,11 +29,20 @@ pub fn replay(gpa: Allocator, pool: *BufferPool, transactions: *Transactions) (h
         switch (record.resource) {
             .wal => continue,
             .relation => {
-                if (record.payload.len != 4) return error.Corrupt;
-                const id = std.mem.readInt(u32, record.payload[0..4], .little);
                 const change = std.enums.fromInt(heap_mod.FileChange, record.kind) orelse return error.Corrupt;
-                try Heap.init(pool, id).redoFiles(change);
-                _ = missing.remove(id);
+                const payload = record.payload;
+                if (payload.len != @as(usize, if (change == .truncate) 8 else 4)) return error.Corrupt;
+                const id = std.mem.readInt(u32, payload[0..4], .little);
+                const heap: Heap = .init(pool, id);
+                if (change == .truncate) {
+                    heap.redoTruncate(std.mem.readInt(u32, payload[4..8], .little)) catch |err| {
+                        if (err != error.NotFound) return err;
+                        try missing.put(gpa, id, {});
+                    };
+                } else {
+                    try heap.redoFiles(change);
+                    _ = missing.remove(id);
+                }
             },
             .transaction => try transactions.redo(record.kind, record.payload),
             .heap => {
@@ -54,11 +62,17 @@ pub fn replay(gpa: Allocator, pool: *BufferPool, transactions: *Transactions) (h
 }
 
 const testing = std.testing;
+const bootstrap_xid = transactions_mod.bootstrap_xid;
+const Catalog = @import("catalog.zig").Shared;
+const Header = @import("tuple.zig").Header;
+const Interrupt = @import("interrupt.zig").Interrupt;
 const LocalPageStore = @import("page_store.zig").LocalPageStore;
+const Locks = @import("locks.zig").Locks;
 const Page = @import("page.zig").Page;
 const page_mod = @import("page.zig");
 const PageStore = @import("page_store.zig").PageStore;
 const Sim = @import("sim.zig").Sim;
+const Transaction = @import("transaction.zig").Transaction;
 const TupleId = @import("tuple.zig").TupleId;
 const Wal = wal_mod.Wal;
 
@@ -69,24 +83,42 @@ fn work(sim: *Sim, pool: *BufferPool) page_mod.Lsn {
     const random = sim.random();
     var ids: [3]std.ArrayList(TupleId) = @splat(.empty);
     defer for (&ids) |*list| list.deinit(testing.allocator);
+    // Only marks need these. Their log is not what is tested here.
+    var transactions: Transactions = .init(testing.io, testing.allocator, null);
+    defer transactions.deinit();
+    var locks: Locks = .init(testing.io, testing.allocator);
+    defer locks.deinit();
+    var catalog: Catalog = .init(testing.allocator, pool);
+    defer catalog.deinit();
+    var interrupt: Interrupt = .{ .io = testing.io };
+    var tx: Transaction = undefined;
+    tx.init(testing.allocator, &catalog, &transactions, &locks, &interrupt, 1);
+    defer tx.deinit();
     var redo: page_mod.Lsn = 0;
-    while (true) step(random, pool, &ids, &redo) catch return redo;
+    while (true) step(random, pool, &tx, &ids, &redo) catch return redo;
 }
 
-fn step(random: std.Random, pool: *BufferPool, ids: *[3]std.ArrayList(TupleId), redo: *page_mod.Lsn) !void {
+fn step(random: std.Random, pool: *BufferPool, tx: *Transaction, ids: *[3]std.ArrayList(TupleId), redo: *page_mod.Lsn) !void {
     const table = random.uintLessThan(u32, ids.len);
     const heap: Heap = .init(pool, table + 1);
     const list = &ids[table];
     var bytes: [3000]u8 = undefined;
-    const tuple = bytes[0..random.intRangeAtMost(usize, 1, if (random.uintLessThan(u8, 10) == 0) bytes.len else 200)];
+    const tuple = bytes[0..random.intRangeAtMost(usize, Header.len, if (random.uintLessThan(u8, 10) == 0) bytes.len else 200)];
     random.bytes(tuple);
+    (Header{ .xmin = bootstrap_xid, .attribute_count = 0 }).encode(tuple[0..Header.len]);
     switch (random.uintLessThan(u8, 100)) {
         0...59 => try list.append(testing.allocator, try heap.insert(tuple)),
         60...74 => if (list.items.len > 0) {
-            const at = random.uintLessThan(usize, list.items.len);
-            list.items[at] = (try heap.update(list.items[at], tuple)).?;
+            const old = list.swapRemove(random.uintLessThan(usize, list.items.len));
+            const xid = try tx.transactions.start();
+            try testing.expectEqual(null, try heap.mark(tx, xid, old, null, .for_update));
+            try tx.transactions.commit(&.{xid});
         },
-        75...92 => if (list.items.len > 0) {
+        75...77 => {
+            _ = try heap.vacuum(tx.transactions);
+            _ = try heap.truncate();
+        },
+        78...92 => if (list.items.len > 0) {
             _ = try heap.delete(list.swapRemove(random.uintLessThan(usize, list.items.len)));
         },
         93 => {

@@ -142,5 +142,5 @@ test "a search path skips what does not exist" {
         .{ "\"Public\", \"a\"\"b\"", &.{} },
         .{ "pg_toast,public", &.{ 99, 2200 } },
         .{ "", &.{} },
-    }) |case| try std.testing.expectEqualSlices(Oid, case[1], try searchPath(arena.allocator(), &f.catalog, case[0], "ann"));
+    }) |case| try std.testing.expectEqualSlices(Oid, case[1], try searchPath(arena.allocator(), &f.tx.catalog, case[0], "ann"));
 }

@@ -4,11 +4,12 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const BufferPool = @import("buffer_pool.zig").BufferPool;
-const Catalog = @import("catalog.zig").Catalog;
+const Catalog = @import("catalog.zig").Shared;
 const Control = @import("control.zig").Control;
 const Diagnostics = @import("diag.zig").Diagnostics;
 const Files = @import("files.zig").Files;
 const LocalPageStore = @import("page_store.zig").LocalPageStore;
+const Locks = @import("locks.zig").Locks;
 const page_size = @import("page.zig").size;
 const recovery = @import("recovery.zig");
 const SqlError = @import("diag.zig").Error;
@@ -40,8 +41,7 @@ pub const Database = struct {
     pool: BufferPool,
     catalog: Catalog,
     transactions: Transactions,
-    /// Held shared by statements that read tables, and exclusively by those that change them.
-    lock: Io.RwLock,
+    locks: Locks,
     checkpoint_mutex: Io.Mutex,
     last_checkpoint: Io.Timestamp,
     /// Changes that were replayed when it was opened.
@@ -70,10 +70,10 @@ pub const Database = struct {
 
         d.transactions.load(files, control.next_xid) catch |err| return recoveryFailure(diag, err);
         d.replayed_count = recovery.replay(gpa, &d.pool, &d.transactions) catch |err| return recoveryFailure(diag, err);
-        if (d.replayed_count > 0) try d.catalog.removeLeftovers(diag);
+        try d.catalog.removeLeftovers(diag, &d.transactions);
         // The next crash should not have to replay all this again.
         if (d.replayed_count > 0) try d.checkpoint(diag);
-        try d.catalog.load(diag);
+        try d.catalog.load(diag, &d.transactions);
     }
 
     fn recoveryFailure(diag: *Diagnostics, err: anyerror) SqlError {
@@ -108,7 +108,7 @@ pub const Database = struct {
         d.pool.wal = &d.wal;
         d.catalog = .init(gpa, &d.pool);
         d.transactions = .init(io, gpa, &d.wal);
-        d.lock = .init;
+        d.locks = .init(io, gpa);
         d.checkpoint_mutex = .init;
         d.last_checkpoint = Io.Clock.awake.now(io);
         d.replayed_count = 0;
@@ -167,9 +167,10 @@ pub const Database = struct {
     }
 
     /// Changes stay only in the log until the next start, and those that were not flushed are
-    /// lost. No statement may be running.
+    /// lost. No session may be there.
     pub fn close(d: *Database) void {
         d.catalog.deinit();
+        d.locks.deinit();
         d.transactions.deinit();
         d.pool.deinit();
         d.store.deinit();

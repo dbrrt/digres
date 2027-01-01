@@ -4,10 +4,12 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const Binder = @import("binder.zig").Binder;
+const characterPosition = @import("lexer.zig").characterPosition;
 const Table = @import("binder.zig").Table;
 const bound = @import("bound.zig");
 const Expr = bound.Expr;
 const Plan = bound.Plan;
+const LockMode = @import("locks.zig").Mode;
 const rows = @import("catalog_rows.zig");
 const Relation = @import("catalog.zig").Relation;
 const SqlError = @import("diag.zig").Error;
@@ -19,11 +21,11 @@ const Target = struct { expr: Expr, name: []const u8 };
 /// Constants without a type become text, unless `keeps_unknown`.
 pub fn select(b: *Binder, s: *const ast.Select, keeps_unknown: bool) SqlError!bound.Query {
     if (s.with != null) return b.unsupported(s.pos, "WITH");
-    if (s.locking.len > 0) return b.unsupported(s.locking[0].pos, "FOR UPDATE or FOR SHARE");
     if (s.with_ties) return b.unsupported(s.pos, "WITH TIES");
 
     var targets: std.ArrayList(Target) = .empty;
     var source: Plan = undefined;
+    b.locking = s.locking;
     var core: ast.SelectCore = .{};
     switch (s.body) {
         .select => |c| {
@@ -37,6 +39,9 @@ pub fn select(b: *Binder, s: *const ast.Select, keeps_unknown: bool) SqlError!bo
             for (c.targets) |*target| try bindTarget(b, &targets, target);
         },
         .values => |lists| {
+            if (s.locking.len > 0) {
+                return b.rt.diag.fail(.feature_not_supported, "{s} cannot be applied to VALUES", .{lockingName(&s.locking[0])});
+            }
             source = try values(b, lists);
             try expand(b, &targets, &b.tables.items[b.first_table], s.pos);
         },
@@ -100,6 +105,29 @@ pub fn select(b: *Binder, s: *const ast.Select, keeps_unknown: bool) SqlError!bo
         .list => |list| for (list) |*e| try groupKey(b, &keys, targets.items[0..count], e),
         .empty, .rollup, .cube, .sets => return b.unsupported(s.pos, "grouping sets"),
     };
+    for (s.locking) |*clause| {
+        const reason: ?[]const u8 = if (is_distinct)
+            "DISTINCT clause"
+        else if (core.group_by.len > 0)
+            "GROUP BY clause"
+        else if (having != null)
+            "HAVING clause"
+        else if (b.aggregates.items.len > 0)
+            "aggregate functions"
+        else
+            null;
+        if (reason) |what| return b.rt.diag.fail(.feature_not_supported, "{s} is not allowed with {s}", .{ lockingName(clause), what });
+        try checkLocked(b, clause);
+    }
+    // The ids of locked rows come after what the client gets.
+    for (b.locked.items) |*table| {
+        targets.append(b.arena(), .{ .name = "", .expr = .{
+            .type_id = types.int8,
+            .pos = 0,
+            .node = .{ .column = .{ .index = table.index, .name = "" } },
+        } }) catch return b.rt.diag.outOfMemory();
+        table.index = @intCast(targets.items.len - 1);
+    }
     if (keys.items.len > 0 or b.aggregates.items.len > 0 or having != null) {
         const key_types = try b.rt.alloc(*const value.Type, keys.items.len);
         for (keys.items, key_types) |key, *t| t.* = try b.comparison(key.type_id, key.pos, .equality);
@@ -129,12 +157,15 @@ pub fn select(b: *Binder, s: *const ast.Select, keeps_unknown: bool) SqlError!bo
     if (sort_keys.len > 0) {
         plan = try over(b, plan.width, .{ .sort = .{ .input = plan, .keys = sort_keys } });
     }
+    if (b.locked.items.len > 0) {
+        plan = try over(b, plan.width, .{ .lock = .{ .input = plan, .tables = b.locked.items } });
+    }
     const offset = if (s.offset) |e| try rowCount(b, e, .offset) else null;
     const limit = if (s.limit) |e| try rowCount(b, e, .limit) else null;
     if (offset != null or limit != null) {
         plan = try over(b, plan.width, .{ .limit = .{ .input = plan, .limit = limit, .offset = offset } });
     }
-    return .{ .plan = plan, .outputs = outputs, .has_scans = b.has_scans };
+    return .{ .plan = plan, .outputs = outputs, .locks_rows = b.locked.items.len > 0 };
 }
 
 fn over(b: *Binder, width: usize, node: Plan.Node) SqlError!*const Plan {
@@ -169,7 +200,23 @@ fn fromItem(b: *Binder, item: *const ast.FromItem) SqlError!Plan {
     switch (item.*) {
         .table => |*table| {
             if (table.sample != null) return b.unsupported(table.name.pos, "TABLESAMPLE");
-            return scan(b, table, try findRelation(b, table.name), false);
+            const clause = lockingOf(b, table) orelse
+                return scan(b, table, try findRelation(b, table.name, .access_share, true), false);
+            const relation = try findRelation(b, table.name, .row_share, true);
+            const plan = try scan(b, table, relation, true);
+            b.locked.append(b.arena(), .{
+                .relation = relation,
+                .table = plan.node.scan.table,
+                .index = b.row_width - 1,
+                .mode = switch (clause.strength) {
+                    .update => .for_update,
+                    .no_key_update => .for_no_key_update,
+                    .share => .for_share,
+                    .key_share => .for_key_share,
+                },
+                .wait = clause.wait,
+            }) catch return b.rt.diag.outOfMemory();
+            return plan;
         },
         .query => |query| return b.unsupported(query.pos, "a subquery in FROM"),
         .function => |function| return b.unsupported(function.pos, "a function in FROM"),
@@ -207,16 +254,65 @@ fn join(b: *Binder, left: Plan, right: Plan, condition: ?*const Expr) SqlError!P
     } } };
 }
 
-pub fn findRelation(b: *Binder, name: ast.Name) SqlError!*Relation {
+// Locking
+
+pub fn lockingName(clause: *const ast.Locking) []const u8 {
+    return switch (clause.strength) {
+        .update => "FOR UPDATE",
+        .no_key_update => "FOR NO KEY UPDATE",
+        .share => "FOR SHARE",
+        .key_share => "FOR KEY SHARE",
+    };
+}
+
+/// What all clauses together say about a table.
+fn lockingOf(b: *const Binder, table: *const ast.FromItem.Table) ?ast.Locking {
+    const name = if (table.alias) |alias| alias.name else table.name.last();
+    var result: ?ast.Locking = null;
+    for (b.locking) |clause| {
+        if (clause.of.len > 0) for (clause.of) |of| {
+            if (std.mem.eql(u8, of.last(), name)) break;
+        } else continue;
+        const so_far = result orelse clause;
+        result = clause;
+        // The stronger ones come first, and waiting is the weakest policy.
+        result.?.strength = @enumFromInt(@min(@intFromEnum(so_far.strength), @intFromEnum(clause.strength)));
+        result.?.wait = @enumFromInt(@max(@intFromEnum(so_far.wait), @intFromEnum(clause.wait)));
+    }
+    return result;
+}
+
+fn checkLocked(b: *Binder, clause: *const ast.Locking) SqlError!void {
+    for (clause.of) |of| {
+        if (of.parts.len > 1) return b.failAt(.syntax_error, of.pos, "{s} must specify unqualified relation names", .{lockingName(clause)});
+        for (b.tables.items[b.first_table..]) |table| {
+            if (std.mem.eql(u8, table.name, of.last())) break;
+        } else return b.failAt(.undefined_table, of.pos, "relation \"{s}\" in {s} clause not found in FROM clause", .{ of.last(), lockingName(clause) });
+    }
+}
+
+/// Finds a table and locks it.
+pub fn findRelation(b: *Binder, name: ast.Name, mode: LockMode, waits: bool) SqlError!*Relation {
+    return openRelation(b, name, mode, waits) catch |err| {
+        // Errors of the lock also point to the name.
+        const report = &b.rt.diag.report.?;
+        if (report.position == null and report.state != .query_canceled) report.position = characterPosition(b.source, name.pos);
+        return err;
+    };
+}
+
+fn openRelation(b: *Binder, name: ast.Name, mode: LockMode, waits: bool) SqlError!*Relation {
     const catalog = b.rt.catalog;
+    const tx = catalog.tx;
+    const diag = b.rt.diag;
     const parts = name.parts;
     if (parts.len == 1) {
-        if (catalog.findRelation(rows.catalog_namespace, parts[0])) |relation| return relation;
-        for (b.search_path) |namespace| if (catalog.findRelation(namespace, parts[0])) |relation| return relation;
+        if (try tx.openRelation(diag, rows.catalog_namespace, parts[0], mode, waits)) |relation| return relation;
+        for (b.search_path) |namespace| if (try tx.openRelation(diag, namespace, parts[0], mode, waits)) |relation| return relation;
     } else {
         try checkDatabase(b, name);
         if (catalog.findNamespace(parts[parts.len - 2])) |namespace| {
-            if (catalog.findRelation(namespace, name.last())) |relation| return relation;
+            if (try tx.openRelation(diag, namespace, name.last(), mode, waits)) |relation| return relation;
         }
     }
     const shown = parts[if (parts.len == 3) 1 else 0..];
@@ -263,8 +359,11 @@ pub fn scan(b: *Binder, table: *const ast.FromItem.Table, relation: *const Relat
     }) catch return b.rt.diag.outOfMemory();
     const width: u32 = @intCast(relation.columns.len + @intFromBool(has_id));
     b.row_width += width;
-    b.has_scans = true;
-    return .{ .width = width, .node = .{ .scan = .{ .relation = relation, .has_id = has_id } } };
+    return .{ .width = width, .node = .{ .scan = .{
+        .relation = relation,
+        .has_id = has_id,
+        .table = @intCast(b.tables.items.len - 1),
+    } } };
 }
 
 /// Makes the lists known as a table with the columns `column1`, `column2`, and so on.

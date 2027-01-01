@@ -1,12 +1,14 @@
 //! Statements after names and types are resolved: what the executor works on.
 
 const std = @import("std");
+const LockMode = @import("locks.zig").Mode;
 const IsTest = @import("ast.zig").IsTest;
 const Oid = @import("catalog.zig").Oid;
 const NewTable = @import("catalog.zig").NewTable;
 const Relation = @import("catalog.zig").Relation;
 const value = @import("value.zig");
 const Value = value.Value;
+const WaitPolicy = @import("ast.zig").WaitPolicy;
 
 pub const Expr = struct {
     type_id: Oid,
@@ -110,13 +112,27 @@ pub const Plan = struct {
         distinct: struct { input: *const Plan, types: []const *const value.Type },
         sort: struct { input: *const Plan, keys: []const SortKey },
         limit: struct { input: *const Plan, limit: ?*const Expr, offset: ?*const Expr },
+        lock: struct { input: *const Plan, tables: []const LockedTable },
     };
 
     pub const Scan = struct {
         relation: *const Relation,
         /// Adds the `TupleId` of the row as a number after the columns.
         has_id: bool = false,
+        /// Place in the list of tables of the query.
+        table: u32,
     };
+};
+
+/// A table whose rows a query locks.
+pub const LockedTable = struct {
+    relation: *const Relation,
+    /// Place in the list of tables of the query.
+    table: u32,
+    /// Where the row has the `TupleId`.
+    index: u32,
+    mode: LockMode,
+    wait: WaitPolicy,
 };
 
 /// Gives the keys, then the results of the aggregates.
@@ -162,8 +178,7 @@ pub const Query = struct {
     plan: *const Plan,
     /// The plan may give more values than these.
     outputs: []const Output,
-    /// Whether it reads tables.
-    has_scans: bool,
+    locks_rows: bool,
 };
 
 pub const Insert = struct {

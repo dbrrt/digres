@@ -33,14 +33,12 @@ const Client = struct {
 
 const Fixture = struct {
     database: catalog.Fixture,
-    lock: std.Io.RwLock,
     interrupt: Interrupt,
     arena: std.heap.ArenaAllocator,
     gpa: std.mem.Allocator,
 
     fn init(f: *Fixture) !void {
         try f.database.init();
-        f.lock = .init;
         f.interrupt = .{ .io = testing.io };
         f.arena = .init(testing.allocator);
         f.gpa = testing.allocator;
@@ -59,16 +57,15 @@ const Fixture = struct {
         var out: std.Io.Writer.Allocating = .init(arena);
         const client: Client = .{ .out = &out.writer };
         var c: statement.Context = .{
-            .io = testing.io,
             .gpa = f.gpa,
-            .rt = .{ .diag = &f.database.diag, .arena = arena, .interrupt = &f.interrupt, .catalog = &f.database.catalog, .user = "postgres", .database = "postgres" },
-            .catalog = &f.database.catalog,
-            .lock = &f.lock,
+            .rt = .{ .diag = &f.database.diag, .arena = arena, .interrupt = &f.interrupt, .catalog = &f.database.tx.catalog, .user = "postgres", .database = "postgres" },
+            .tx = &f.database.tx,
             .search_path = "\"$user\", public",
         };
         if (f.execute(&c, client, source)) |tag| {
             if (!std.mem.startsWith(u8, tag, "SELECT")) try out.writer.print("{s}\n", .{tag});
         } else |err| {
+            f.database.tx.rollback();
             if (err != error.SqlError) return err;
             try client.report(f.database.diag.report.?);
         }
@@ -77,7 +74,9 @@ const Fixture = struct {
 
     fn execute(_: *Fixture, c: *statement.Context, client: Client, source: []const u8) ![]const u8 {
         const statements = try parser.parse(c.rt.diag, c.rt.arena, source);
-        return statement.run(c, client, statements[0].kind, source);
+        const tag = try statement.run(c, client, statements[0].kind, source);
+        try c.tx.commit(c.rt.diag);
+        return tag;
     }
 };
 

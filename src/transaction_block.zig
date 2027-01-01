@@ -7,6 +7,7 @@ const Diagnostics = @import("diag.zig").Diagnostics;
 const Error = @import("diag.zig").Error;
 const Report = @import("diag.zig").Report;
 const SessionSettings = @import("session_settings.zig").SessionSettings;
+const Transaction = @import("transaction.zig").Transaction;
 const TransactionStatus = @import("protocol.zig").TransactionStatus;
 
 /// What a transaction statement did.
@@ -15,6 +16,7 @@ pub const Outcome = struct { tag: []const u8, warning: ?Report = null };
 pub const TransactionBlock = struct {
     gpa: Allocator,
     settings: *SessionSettings,
+    tx: *Transaction,
     /// `implicit` lasts until the end of the message from the client.
     state: enum { idle, implicit, explicit, failed } = .idle,
     /// Their names, outermost first.
@@ -64,17 +66,19 @@ pub const TransactionBlock = struct {
     pub fn fail(b: *TransactionBlock) void {
         switch (b.state) {
             .idle, .failed => {},
-            .implicit => b.end(.rollback),
+            .implicit => b.rollback(),
             .explicit => {
                 b.settings.rollbackTo(b.depth());
+                // The locks go at once. Others need not wait until the client has reacted.
+                if (b.tx.level() > 0) b.tx.rollbackLevel(b.tx.level()) else b.tx.rollback();
                 b.state = .failed;
             },
         }
     }
 
-    /// To be called at the end of each message.
-    pub fn endMessage(b: *TransactionBlock) void {
-        if (b.state == .implicit) b.end(.commit);
+    /// To be called at the end of each message, before its last answer.
+    pub fn endMessage(b: *TransactionBlock, diag: *Diagnostics) Error!void {
+        if (b.state == .implicit) try b.commit(diag);
     }
 
     fn begin(b: *TransactionBlock, state: @FieldType(TransactionBlock, "state")) void {
@@ -83,11 +87,18 @@ pub const TransactionBlock = struct {
         b.has_queried = false;
     }
 
-    fn end(b: *TransactionBlock, how: enum { commit, rollback }) void {
-        switch (how) {
-            .commit => b.settings.commit(),
-            .rollback => b.settings.rollback(),
-        }
+    /// After an error, everything was rolled back.
+    fn commit(b: *TransactionBlock, diag: *Diagnostics) Error!void {
+        errdefer b.rollback();
+        try b.tx.commit(diag);
+        b.settings.commit();
+        b.dropSavepoints(0);
+        b.state = .idle;
+    }
+
+    fn rollback(b: *TransactionBlock) void {
+        b.tx.rollback();
+        b.settings.rollback();
         b.dropSavepoints(0);
         b.state = .idle;
     }
@@ -107,19 +118,22 @@ pub const TransactionBlock = struct {
                 else
                     null };
             },
-            .commit => |commit| return b.finish(diag, .commit, commit.chain),
-            .rollback => |rollback| return b.finish(diag, .rollback, rollback.chain),
+            .commit => |how| return b.finish(diag, .commit, how.chain),
+            .rollback => |how| return b.finish(diag, .rollback, how.chain),
             .savepoint => |name| {
                 try b.requireBlock(diag, "SAVEPOINT");
                 const copy = b.gpa.dupe(u8, name) catch return diag.outOfMemory();
                 errdefer b.gpa.free(copy);
-                b.savepoints.append(b.gpa, copy) catch return diag.outOfMemory();
+                b.savepoints.ensureUnusedCapacity(b.gpa, 1) catch return diag.outOfMemory();
+                try b.tx.savepoint(diag);
+                b.savepoints.appendAssumeCapacity(copy);
                 return .{ .tag = "SAVEPOINT" };
             },
             .release => |name| {
                 try b.requireBlock(diag, "RELEASE SAVEPOINT");
                 const index = try b.findSavepoint(diag, name);
                 b.settings.release(index + 2);
+                b.tx.releaseTo(@intCast(index));
                 b.dropSavepoints(index);
                 return .{ .tag = "RELEASE" };
             },
@@ -127,6 +141,7 @@ pub const TransactionBlock = struct {
                 try b.requireBlock(diag, "ROLLBACK TO SAVEPOINT");
                 const index = try b.findSavepoint(diag, name);
                 b.settings.rollbackTo(index + 2);
+                b.tx.rollbackLevel(@intCast(index + 1));
                 b.dropSavepoints(index + 1);
                 b.state = .explicit;
                 return .{ .tag = "ROLLBACK" };
@@ -143,11 +158,11 @@ pub const TransactionBlock = struct {
         if (b.state != .explicit and b.state != .failed) {
             if (chain) try b.requireBlock(diag, if (how == .commit) "COMMIT AND CHAIN" else "ROLLBACK AND CHAIN");
             // This also ends what went before in the same message.
-            b.end(if (is_commit) .commit else .rollback);
+            if (is_commit) try b.commit(diag) else b.rollback();
             return .{ .tag = tag, .warning = warning(.no_active_sql_transaction, "there is no transaction in progress") };
         }
         const modes = b.settings.transactionModes();
-        b.end(if (is_commit) .commit else .rollback);
+        if (is_commit) try b.commit(diag) else b.rollback();
         if (chain) {
             b.begin(.explicit);
             b.settings.setTransactionModes(modes);
@@ -225,19 +240,22 @@ const Fixture = struct {
     server: Config,
     diag: Diagnostics,
     settings: SessionSettings,
+    database: @import("catalog.zig").Fixture,
     block: TransactionBlock,
     arena: std.heap.ArenaAllocator,
 
-    fn init(f: *Fixture) void {
+    fn init(f: *Fixture) !void {
         f.server = .init(testing.io, testing.allocator);
         f.diag = .init(testing.allocator);
         f.settings = .init(testing.allocator, testing.io, &f.server);
-        f.block = .{ .gpa = testing.allocator, .settings = &f.settings };
+        try f.database.init();
+        f.block = .{ .gpa = testing.allocator, .settings = &f.settings, .tx = &f.database.tx };
         f.arena = .init(testing.allocator);
     }
 
     fn deinit(f: *Fixture) void {
         f.block.deinit();
+        f.database.deinit();
         f.settings.deinit();
         f.diag.deinit();
         f.server.deinit();
@@ -246,7 +264,6 @@ const Fixture = struct {
 
     /// Runs one message and returns the tag of its last statement, or the SQLSTATE of its warning or error.
     fn run(f: *Fixture, source: []const u8) ![]const u8 {
-        defer f.block.endMessage();
         var result: []const u8 = "";
         for (try parser.parse(&f.diag, f.arena.allocator(), source)) |statement| {
             result = f.runOne(statement.kind) catch {
@@ -254,6 +271,7 @@ const Fixture = struct {
                 return f.diag.report.?.state.code();
             };
         }
+        try f.block.endMessage(&f.diag);
         return result;
     }
 
@@ -292,7 +310,7 @@ const Fixture = struct {
 
 test "blocks begin and end" {
     var f: Fixture = undefined;
-    f.init();
+    try f.init();
     defer f.deinit();
     try f.expect("25P01", "COMMIT");
     try f.expect("25P01", "ROLLBACK");
@@ -315,7 +333,7 @@ test "blocks begin and end" {
 
 test "savepoints undo settings and errors" {
     var f: Fixture = undefined;
-    f.init();
+    try f.init();
     defer f.deinit();
     try f.expect("SAVEPOINT", "BEGIN; SET application_name = a; SAVEPOINT s; SET application_name = b; SAVEPOINT s");
     try f.expect("SET", "SET application_name = c");
@@ -333,7 +351,7 @@ test "savepoints undo settings and errors" {
 
 test "a message without a block is one transaction" {
     var f: Fixture = undefined;
-    f.init();
+    try f.init();
     defer f.deinit();
     try f.expect("25P01", "SET application_name = a; SAVEPOINT s");
     try f.expectName("");
@@ -343,7 +361,7 @@ test "a message without a block is one transaction" {
 
 test "transaction modes" {
     var f: Fixture = undefined;
-    f.init();
+    try f.init();
     defer f.deinit();
     try f.expect("BEGIN", "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY");
     // Make the end of the transaction move the texts.

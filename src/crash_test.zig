@@ -1,5 +1,6 @@
-//! Runs statements on a simulated machine that fails in every way it can, and checks after each
-//! restart that every acknowledged statement is there, and nothing that was never asked for.
+//! Runs transactions on a simulated machine that fails in every way it can, and checks after each
+//! restart that every acknowledged one is there, and that the last one is there as a whole or not
+//! at all.
 //!
 //! `zig build soak` does the same for much longer.
 
@@ -17,6 +18,7 @@ const parser = @import("parser.zig");
 const Report = @import("diag.zig").Report;
 const Sim = @import("sim.zig").Sim;
 const statement = @import("statement.zig");
+const Transaction = @import("transaction.zig").Transaction;
 
 const gpa = testing.allocator;
 const first_seed = @import("build_options").seed;
@@ -51,11 +53,20 @@ const Client = struct {
 const Version = struct { number: u32, len: u16 };
 const Rows = std.AutoArrayHashMapUnmanaged(u32, Version);
 
-/// What a statement does to one table. Null means that there is no such table.
+/// Null where there is no such table.
+const Tables = [table_count]?Rows;
+
+/// A transaction and what it leads to.
 const Change = struct {
-    table: usize,
-    source: []const u8,
-    after: ?Rows,
+    steps: []const Step,
+    after: Tables,
+
+    const Step = union(enum) {
+        statement: []const u8,
+        savepoint,
+        /// To the last savepoint, which then goes away.
+        rollback,
+    };
 };
 
 const Machine = struct {
@@ -64,9 +75,10 @@ const Machine = struct {
     is_running: bool = false,
     diag: Diagnostics,
     interrupt: Interrupt,
+    tx: Transaction,
     /// Freed after every statement.
     arena: ArenaAllocator,
-    tables: [table_count]?Rows = @splat(null),
+    tables: Tables = @splat(null),
     next_id: u32 = 0,
     next_version: u32 = 0,
     /// One of this many statements drops a table.
@@ -80,6 +92,7 @@ const Machine = struct {
             .database = undefined,
             .diag = .init(gpa),
             .interrupt = undefined,
+            .tx = undefined,
             .arena = .init(gpa),
         };
         m.interrupt = .{ .io = m.sim.io() };
@@ -88,7 +101,7 @@ const Machine = struct {
     }
 
     fn deinit(m: *Machine) void {
-        if (m.is_running) m.database.close();
+        if (m.is_running) m.stop();
         for (&m.tables) |*table| if (table.*) |*rows| rows.deinit(gpa);
         m.arena.deinit();
         m.diag.deinit();
@@ -98,23 +111,40 @@ const Machine = struct {
     fn start(m: *Machine) !void {
         m.diag.clear();
         try m.database.open(m.sim.io(), gpa, &m.diag, m.sim.files(), options);
+        m.tx.init(gpa, &m.database.catalog, &m.database.transactions, &m.database.locks, &m.interrupt, 1);
         m.is_running = true;
     }
 
-    fn run(m: *Machine, source: []const u8) ![]const [2][]const u8 {
+    fn stop(m: *Machine) void {
+        m.tx.deinit();
+        m.database.close();
+        m.is_running = false;
+    }
+
+    /// Runs one transaction.
+    fn run(m: *Machine, steps: []const Change.Step) ![]const [2][]const u8 {
         m.diag.clear();
+        errdefer m.tx.rollback();
         const arena = m.arena.allocator();
         var rows: std.ArrayList([2][]const u8) = .empty;
-        var c: statement.Context = .{
-            .io = m.sim.io(),
-            .gpa = gpa,
-            .rt = .{ .diag = &m.diag, .arena = arena, .interrupt = &m.interrupt, .catalog = &m.database.catalog, .user = "postgres", .database = "postgres" },
-            .catalog = &m.database.catalog,
-            .lock = &m.database.lock,
-            .search_path = "public",
+        for (steps) |step| switch (step) {
+            .savepoint => try m.tx.savepoint(&m.diag),
+            .rollback => {
+                m.tx.rollbackLevel(m.tx.level());
+                m.tx.releaseTo(m.tx.level() - 1);
+            },
+            .statement => |source| {
+                var c: statement.Context = .{
+                    .gpa = gpa,
+                    .rt = .{ .diag = &m.diag, .arena = arena, .interrupt = &m.interrupt, .catalog = &m.tx.catalog, .user = "postgres", .database = "postgres" },
+                    .tx = &m.tx,
+                    .search_path = "public",
+                };
+                const statements = try parser.parse(&m.diag, arena, source);
+                _ = try statement.run(&c, Client{ .arena = arena, .rows = &rows }, statements[0].kind, source);
+            },
         };
-        const statements = try parser.parse(&m.diag, arena, source);
-        _ = try statement.run(&c, Client{ .arena = arena, .rows = &rows }, statements[0].kind, source);
+        try m.tx.commit(&m.diag);
         return rows.items;
     }
 
@@ -130,15 +160,49 @@ const Machine = struct {
         return std.fmt.allocPrint(arena, "{d}:{s}", .{ v.number, bytes });
     }
 
-    /// Makes up a statement.
+    /// Makes up a transaction.
     fn choose(m: *Machine) !Change {
         const random = m.sim.random();
         const arena = m.arena.allocator();
+        var steps: std.ArrayList(Change.Step) = .empty;
+        var tables = m.tables;
+        if (random.uintLessThan(u8, 15) == 0) {
+            const index = random.uintLessThan(usize, table_count);
+            const source = if (tables[index] == null) "vacuum" else try std.fmt.allocPrint(arena, "vacuum t{d}", .{index});
+            try steps.append(arena, .{ .statement = source });
+            return .{ .steps = steps.items, .after = tables };
+        }
+        var saved: std.ArrayList(Tables) = .empty;
+        for (0..if (random.uintLessThan(u8, 4) == 0) random.intRangeAtMost(usize, 2, 8) else 1) |i| {
+            if (i > 0) switch (random.uintLessThan(u8, 6)) {
+                0, 1 => {
+                    try steps.append(arena, .savepoint);
+                    try saved.append(arena, tables);
+                },
+                2 => if (saved.pop()) |before| {
+                    try steps.append(arena, .rollback);
+                    tables = before;
+                },
+                else => {},
+            };
+            try steps.append(arena, .{ .statement = try m.chooseStatement(&tables) });
+        }
+        return .{ .steps = steps.items, .after = tables };
+    }
+
+    /// Makes up a statement and does to `tables` what it should do.
+    fn chooseStatement(m: *Machine, tables: *Tables) ![]const u8 {
+        const random = m.sim.random();
+        const arena = m.arena.allocator();
         const index = random.uintLessThan(usize, table_count);
-        const old = m.tables[index] orelse
-            return .{ .table = index, .source = try std.fmt.allocPrint(arena, "create table t{d} (id int, v text)", .{index}), .after = .empty };
-        if (random.uintLessThan(u8, m.drop_interval) == 0)
-            return .{ .table = index, .source = try std.fmt.allocPrint(arena, "drop table t{d}", .{index}), .after = null };
+        const old = tables[index] orelse {
+            tables[index] = .empty;
+            return std.fmt.allocPrint(arena, "create table t{d} (id int, v text)", .{index});
+        };
+        if (random.uintLessThan(u8, m.drop_interval) == 0) {
+            tables[index] = null;
+            return std.fmt.allocPrint(arena, "drop table t{d}", .{index});
+        }
 
         var rows = try old.clone(arena);
         var source: std.Io.Writer.Allocating = .init(arena);
@@ -169,17 +233,20 @@ const Machine = struct {
                 if (new) |v| rows.values()[i] = v else rows.swapRemoveAt(i);
             }
         }
-        return .{ .table = index, .source = source.written(), .after = rows };
+        tables[index] = rows;
+        return source.written();
     }
 
-    fn keep(m: *Machine, index: usize, rows: ?Rows) !void {
-        const copy: ?Rows = if (rows) |r| try r.clone(gpa) else null;
-        if (m.tables[index]) |*old| old.deinit(gpa);
-        m.tables[index] = copy;
+    fn keep(m: *Machine, tables: *const Tables) !void {
+        for (&m.tables, tables) |*old, new| {
+            const copy: ?Rows = if (new) |rows| try rows.clone(gpa) else null;
+            if (old.*) |*rows| rows.deinit(gpa);
+            old.* = copy;
+        }
     }
 
-    /// Runs statements until the machine or the database fails, or by chance. Returns the
-    /// statement that was not acknowledged.
+    /// Runs transactions until the machine or the database fails, or by chance. Returns the one
+    /// that was not acknowledged.
     fn work(m: *Machine, can_fail: bool) !?Change {
         while (true) {
             _ = m.arena.reset(.{ .retain_with_limit = 1 << 20 });
@@ -198,8 +265,8 @@ const Machine = struct {
                 };
             }
             const change = try m.choose();
-            if (m.run(change.source)) |_| {
-                try m.keep(change.table, change.after);
+            if (m.run(change.steps)) |_| {
+                try m.keep(&change.after);
                 continue;
             } else |err| if (!can_fail and !m.sim.crashed) return err;
             if (m.sim.crashed or m.database.hasFailed()) return change;
@@ -209,54 +276,46 @@ const Machine = struct {
             m.sim.faults = .{};
             const crash_after = m.sim.crash_after;
             m.sim.crash_after = null;
-            try m.check(change);
+            try m.check(null);
             m.sim.faults = faults;
             m.sim.crash_after = crash_after;
         }
     }
 
-    /// Compares all tables with what they should hold. `open` may have been done in part.
+    /// Compares all tables with what they should hold: what was acknowledged, and all of `open` or
+    /// nothing of it.
     fn check(m: *Machine, open: ?Change) !void {
-        for (0..table_count) |index| {
-            const arena = m.arena.allocator();
-            const before = m.tables[index];
-            const after = if (open != null and open.?.table == index) open.?.after else before;
-            const found = m.run(try std.fmt.allocPrint(arena, "select id, v from t{d}", .{index})) catch |err| {
+        const arena = m.arena.allocator();
+        var found: [table_count]?[]const [2][]const u8 = undefined;
+        for (&found, 0..) |*rows, index| {
+            const source = try std.fmt.allocPrint(arena, "select id, v from t{d}", .{index});
+            rows.* = m.run(&.{.{ .statement = source }}) catch |err| none: {
                 if (err != error.SqlError or m.diag.report.?.state != .undefined_table) return err;
-                if (before != null and after != null) return error.TableLost;
-                try m.keep(index, null);
-                continue;
+                break :none null;
             };
-            if (before == null and after == null) return error.TableCameBack;
-
-            var rows: Rows = .empty;
-            var has_duplicates = false;
-            for (found) |row| {
-                const id = try std.fmt.parseInt(u32, row[0], 10);
-                const v = for ([_]?Rows{ before, after }) |side| {
-                    const v = (side orelse continue).get(id) orelse continue;
-                    if (std.mem.eql(u8, row[1], try text(arena, v))) break v;
-                } else return error.UnknownRow;
-                const entry = try rows.getOrPut(arena, id);
-                if (entry.found_existing) {
-                    // An update writes the new row before it removes the old one.
-                    if (entry.value_ptr.number == v.number) return error.RowTwice;
-                    has_duplicates = true;
-                }
-                entry.value_ptr.* = v;
-            }
-            if (before != null and after != null) for (before.?.keys()) |id| {
-                if (after.?.contains(id) and !rows.contains(id)) return error.RowLost;
-            };
-            // Half a dropped table is not a dropped table.
-            if (after == null and rows.count() != before.?.count()) return error.RowLost;
-            if (has_duplicates) {
-                _ = try m.run(try std.fmt.allocPrint(arena, "delete from t{d}", .{index}));
-                rows = .empty;
-            }
-            try m.keep(index, rows);
         }
+        compare(arena, &m.tables, &found) catch |err| {
+            const change = open orelse return err;
+            try compare(arena, &change.after, &found);
+            try m.keep(&change.after);
+        };
         try m.checkCatalog();
+    }
+
+    fn compare(arena: Allocator, expected: *const Tables, found: *const [table_count]?[]const [2][]const u8) !void {
+        for (expected, found) |table, rows| {
+            if (table == null and rows == null) continue;
+            if (table == null) return error.TableCameBack;
+            if (rows == null) return error.TableLost;
+            var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            for (rows.?) |row| {
+                const id = try std.fmt.parseInt(u32, row[0], 10);
+                const v = table.?.get(id) orelse return error.UnknownRow;
+                if (!std.mem.eql(u8, row[1], try text(arena, v))) return error.WrongVersion;
+                if ((try seen.getOrPut(arena, id)).found_existing) return error.RowTwice;
+            }
+            if (seen.count() != table.?.count()) return error.RowLost;
+        }
     }
 
     /// Loading has checked already that every column has a table.
@@ -293,8 +352,7 @@ const Machine = struct {
         if (!m.sim.crashed and !m.database.hasFailed() and random.uintLessThan(u8, 4) == 0) {
             m.database.checkpoint(&m.diag) catch |err| if (!can_fail and !m.sim.crashed) return err;
         }
-        m.database.close();
-        m.is_running = false;
+        m.stop();
         var attempts: usize = 0;
         while (true) : (attempts += 1) {
             if (random.uintLessThan(u8, 3) == 0) m.sim.kill() else try m.sim.crash();
@@ -369,8 +427,8 @@ test "the log stays small" {
             checkpoints += 1;
         }
         const change = try m.choose();
-        _ = try m.run(change.source);
-        try m.keep(change.table, change.after);
+        _ = try m.run(change.steps);
+        try m.keep(&change.after);
 
         const names = try files.list(gpa, "wal");
         defer @import("files.zig").Files.freeList(gpa, names);
