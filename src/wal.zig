@@ -204,6 +204,11 @@ pub const Wal = struct {
     file: ?File = null,
     failed: std.atomic.Value(bool) = .init(false),
 
+    /// Guards `is_flushing`. Commits wait here and not for `write_mutex`: whoever holds that could
+    /// take it again and again before the others learn that their part is durable.
+    flush_mutex: Io.Mutex = .init,
+    flush_done: Io.Condition = .init,
+    is_flushing: bool = false,
     flush_count: std.atomic.Value(u64) = .init(0),
 
     /// Starts the log of a new database.
@@ -360,10 +365,28 @@ pub const Wal = struct {
     pub fn flush(w: *Wal, lsn: Lsn) Error!void {
         if (w.hasFailed()) return error.InputOutput;
         if (w.flushed.load(.acquire) >= lsn) return;
+        w.flush_mutex.lockUncancelable(w.io);
+        defer w.flush_mutex.unlock(w.io);
+        while (true) {
+            if (w.hasFailed()) return error.InputOutput;
+            if (w.flushed.load(.acquire) >= lsn) return;
+            if (!w.is_flushing) break;
+            w.flush_done.waitUncancelable(w.io, &w.flush_mutex);
+        }
+        w.is_flushing = true;
+        w.flush_mutex.unlock(w.io);
+        defer {
+            w.flush_mutex.lockUncancelable(w.io);
+            w.is_flushing = false;
+            w.flush_done.broadcast(w.io);
+        }
+        try w.flushPending();
+    }
+
+    fn flushPending(w: *Wal) Error!void {
         w.write_mutex.lockUncancelable(w.io);
         defer w.write_mutex.unlock(w.io);
         if (w.hasFailed()) return error.InputOutput;
-        if (w.flushed.load(.acquire) >= lsn) return;
         errdefer w.fail();
         try w.writePending();
         if (w.flushed.load(.acquire) == w.written.load(.acquire)) return;
@@ -690,4 +713,53 @@ test "concurrent records are whole" {
         count.* += 1;
     }
     for (counts) |count| try testing.expectEqual(per_thread, count);
+}
+
+const SlowSync = struct {
+    var inner: *const Files.VTable = undefined;
+
+    fn sync(ctx: *anyopaque, handle: files_mod.Handle) files_mod.Error!void {
+        testing.io.sleep(.fromMilliseconds(2), .awake) catch {};
+        return inner.sync(ctx, handle);
+    }
+
+    fn commit(w: *Wal, count: usize, failures: *std.atomic.Value(u32)) void {
+        for (0..count) |_| {
+            const range = w.append(.heap, 1, "row") catch {
+                _ = failures.fetchAdd(1, .monotonic);
+                return;
+            };
+            w.flush(range.end) catch {
+                _ = failures.fetchAdd(1, .monotonic);
+            };
+        }
+    }
+};
+
+test "more clients need fewer flushes per commit" {
+    var flushes: [3]u64 = undefined;
+    const commits = 64;
+    for ([_]usize{ 1, 4, 16 }, &flushes) |clients, *count| {
+        // Only whoever writes the log uses the files, so one thread at a time.
+        var sim: Sim = .init(testing.allocator, 1);
+        defer sim.deinit();
+        var files = sim.files();
+        SlowSync.inner = files.vtable;
+        var vtable = files.vtable.*;
+        vtable.sync = SlowSync.sync;
+        files.vtable = &vtable;
+
+        var w: Wal = try .create(testing.allocator, testing.io, files, 7, .{ .buffer_size = max_record_len });
+        defer w.deinit();
+        const before = w.flush_count.load(.monotonic);
+        var failures: std.atomic.Value(u32) = .init(0);
+        var group: Io.Group = .init;
+        for (0..clients) |_| try group.concurrent(testing.io, SlowSync.commit, .{ &w, commits / clients, &failures });
+        try group.await(testing.io);
+        try testing.expectEqual(0, failures.load(.monotonic));
+        count.* = w.flush_count.load(.monotonic) - before;
+    }
+    try testing.expectEqual(commits, flushes[0]);
+    try testing.expect(flushes[1] < commits * 3 / 4);
+    try testing.expect(flushes[2] < flushes[1]);
 }

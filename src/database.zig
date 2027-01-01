@@ -19,6 +19,8 @@ const Wal = wal_mod.Wal;
 pub const Options = struct {
     /// In bytes.
     cache_size: u64 = 8 << 20,
+    /// Pages in a file of a table. Must stay the same.
+    segment_blocks: u32 = LocalPageStore.default_segment_blocks,
     wal: wal_mod.Options = .{},
     checkpoint_interval: Io.Duration = .fromSeconds(5 * 60),
     /// Checkpoints begin early enough to keep the log below this size, if the disk keeps up.
@@ -87,7 +89,7 @@ pub const Database = struct {
         d.control = control;
         d.wal = wal;
         errdefer d.wal.deinit();
-        d.store = LocalPageStore.init(gpa, io, files) catch |err| return storageFailure(diag, err);
+        d.store = LocalPageStore.initWithSegments(gpa, io, files, options.segment_blocks) catch |err| return storageFailure(diag, err);
         errdefer d.store.deinit();
         const frame_count = std.math.cast(u32, options.cache_size / page_size) orelse std.math.maxInt(u32);
         d.pool = BufferPool.init(gpa, io, d.store.store(), frame_count) catch return diag.outOfMemory();

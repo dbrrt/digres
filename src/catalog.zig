@@ -125,8 +125,36 @@ pub const Catalog = struct {
 
     // Changes
 
-    /// The name must be free.
+    /// The name must be free. After an error, pointers to relations and types are invalid.
     pub fn createTable(c: *Catalog, diag: *Diagnostics, new: NewTable) SqlError!*Relation {
+        errdefer c.reload();
+        return c.tryCreateTable(diag, new);
+    }
+
+    /// The relation is gone afterwards. After an error, it may be gone or not, and pointers to
+    /// relations and types are invalid.
+    pub fn dropTable(c: *Catalog, diag: *Diagnostics, relation: *Relation) SqlError!void {
+        errdefer c.reload();
+        return c.tryDropTable(diag, relation);
+    }
+
+    /// Finishes or takes back a change that failed on the way.
+    fn reload(c: *Catalog) void {
+        const gpa = c.gpa;
+        const pool = c.pool;
+        c.deinit();
+        c.* = .init(gpa, pool);
+        // The client hears of the first error.
+        var diag: Diagnostics = .init(gpa);
+        defer diag.deinit();
+        if (c.removeLeftovers(&diag)) |_| {
+            if (c.load(&diag)) |_| return else |_| {}
+        } else |_| {}
+        // The next start has to do it.
+        if (pool.wal) |wal| wal.fail();
+    }
+
+    fn tryCreateTable(c: *Catalog, diag: *Diagnostics, new: NewTable) SqlError!*Relation {
         const oid = c.newOid();
         const row_type = c.newOid();
         const array_type = c.newOid();
@@ -179,8 +207,7 @@ pub const Catalog = struct {
         return relation;
     }
 
-    /// The relation is gone afterwards.
-    pub fn dropTable(c: *Catalog, diag: *Diagnostics, relation: *Relation) SqlError!void {
+    fn tryDropTable(c: *Catalog, diag: *Diagnostics, relation: *Relation) SqlError!void {
         const oid = relation.class.oid;
         // This is first: after a crash, `removeLeftovers` does the rest.
         try c.deleteRows(diag, rows.Class, "oid", oid);

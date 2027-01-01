@@ -8,6 +8,8 @@ pub fn build(b: *std.Build) void {
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version);
+    build_options.addOption(usize, "crashes", 100);
+    build_options.addOption(u64, "seed", 0);
 
     const mod = b.addModule("digres", .{
         .root_source_file = b.path("src/root.zig"),
@@ -38,6 +40,20 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all tests");
     const mod_tests = b.addTest(.{ .root_module = mod });
     test_step.dependOn(&b.addRunArtifact(mod_tests).step);
+
+    const soak_options = b.addOptions();
+    soak_options.addOption([]const u8, "version", version);
+    soak_options.addOption(usize, "crashes", b.option(usize, "crashes", "Number of crashes that `soak` simulates") orelse 10_000);
+    soak_options.addOption(u64, "seed", b.option(u64, "seed", "First seed of `soak`") orelse 0);
+    const soak_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+    });
+    soak_mod.addOptions("build_options", soak_options);
+    const soak_tests = b.addTest(.{ .name = "soak", .root_module = soak_mod, .filters = &.{"crashes and faults"} });
+    const soak_step = b.step("soak", "Simulate many crashes and check that nothing is lost");
+    soak_step.dependOn(&b.addRunArtifact(soak_tests).step);
 
     // Check the real binary too: arguments, output streams, and exit codes.
     const version_check = b.addRunArtifact(exe);

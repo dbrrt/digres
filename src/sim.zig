@@ -18,11 +18,14 @@ pub const Faults = struct {
     read: u16 = 0,
     write: u16 = 0,
     sync: u16 = 0,
+    /// Only files that were created below this path fail like that.
+    below: []const u8 = "",
     /// Total size of all files, after which writes fail with `NoSpaceLeft`.
     capacity: u64 = std.math.maxInt(u64),
 };
 
 const Inode = struct {
+    first_name: []const u8,
     /// What readers see.
     live: std.ArrayList(u8) = .empty,
     /// What is certain to survive a crash.
@@ -118,6 +121,13 @@ pub const Sim = struct {
         s.crashed = false;
     }
 
+    /// Only the process ends. What it wrote is there, but not safe from the next crash.
+    pub fn kill(s: *Sim) void {
+        s.open_files.clearRetainingCapacity();
+        s.crash_after = null;
+        s.crashed = false;
+    }
+
     fn persistSector(s: *Sim, inode: *Inode, sector: u64) Allocator.Error!void {
         const start: usize = @intCast(sector * sector_size);
         const end = @min(start + sector_size, inode.live.items.len);
@@ -145,8 +155,8 @@ pub const Sim = struct {
         for (s.live_names.values()) |inode| s.used += inode.live.items.len;
     }
 
-    fn chance(s: *Sim, per_mille: u16) bool {
-        return per_mille != 0 and s.random().uintLessThan(u16, 1000) < per_mille;
+    fn fails(s: *Sim, path: []const u8, per_mille: u16) bool {
+        return per_mille != 0 and std.mem.startsWith(u8, path, s.faults.below) and s.random().uintLessThan(u16, 1000) < per_mille;
     }
 
     /// Counts a change to the disk and fails if the machine stops here.
@@ -196,9 +206,9 @@ pub const Sim = struct {
             if (create == .never) return error.FileNotFound;
             try s.step();
             const inode = try s.arena.allocator().create(Inode);
-            inode.* = .{};
+            inode.* = .{ .first_name = try s.arena.allocator().dupe(u8, path) };
             try s.inodes.append(s.gpa, inode);
-            try s.live_names.put(s.gpa, try s.arena.allocator().dupe(u8, path), inode);
+            try s.live_names.put(s.gpa, inode.first_name, inode);
             break :created inode;
         };
         for (s.open_files.items, 0..) |*slot, i| {
@@ -220,7 +230,7 @@ pub const Sim = struct {
     fn read(ctx: *anyopaque, handle: Handle, buffer: []u8, offset: u64) Error!usize {
         const s = self(ctx);
         const inode = try s.inodeOf(handle);
-        if (s.chance(s.faults.read)) return error.InputOutput;
+        if (s.fails(inode.first_name, s.faults.read)) return error.InputOutput;
         if (offset >= inode.live.items.len) return 0;
         const bytes = inode.live.items[@intCast(offset)..];
         const len = @min(bytes.len, buffer.len);
@@ -236,7 +246,7 @@ pub const Sim = struct {
         var len = bytes.len;
         var result: Error!void = {};
         if (s.step()) {
-            if (s.chance(s.faults.write)) result = error.InputOutput;
+            if (s.fails(inode.first_name, s.faults.write)) result = error.InputOutput;
         } else |err| result = err;
         // A failed write may have written some of its bytes.
         if (std.meta.isError(result)) len = s.random().uintLessThan(usize, bytes.len + 1);
@@ -263,7 +273,7 @@ pub const Sim = struct {
         const s = self(ctx);
         const inode = try s.inodeOf(handle);
         try s.step();
-        if (s.chance(s.faults.sync)) {
+        if (s.fails(inode.first_name, s.faults.sync)) {
             // As on Linux, the kernel forgets the writes that failed: a retry does not help.
             // Readers still see them, but they are gone after a crash.
             for (inode.dirty.keys()) |sector| {
@@ -321,7 +331,7 @@ pub const Sim = struct {
     fn syncDir(ctx: *anyopaque, path: []const u8) Error!void {
         const s = self(ctx);
         try s.step();
-        if (s.chance(s.faults.sync)) return error.InputOutput;
+        if (s.fails(path, s.faults.sync)) return error.InputOutput;
         for (s.live_names.keys()) |name| {
             if (std.mem.eql(u8, files_mod.dirName(name), path)) try s.persistName(name);
         }

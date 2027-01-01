@@ -27,3 +27,5 @@ jobs:
         run: zig build
       - name: Test
         run: zig build test --summary all
+      - name: Simulated crashes
+        run: zig build soak -Dcrashes=3000

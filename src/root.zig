@@ -20,6 +20,7 @@ pub const cli = @import("cli.zig");
 pub const config = @import("config.zig");
 pub const connection = @import("connection.zig");
 pub const control = @import("control.zig");
+pub const crash_test = @import("crash_test.zig");
 pub const credentials = @import("credentials.zig");
 pub const database = @import("database.zig");
 pub const deparser = @import("deparser.zig");

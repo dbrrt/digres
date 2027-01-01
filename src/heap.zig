@@ -113,7 +113,7 @@ pub const Heap = struct {
             try apply(page, kind, std.mem.readInt(u16, logged.data[0..2], .little), logged.data[2..]);
             break :free page.freeSpace();
         };
-        try FreeSpaceMap.init(pool, logged.id.relation.id).set(logged.id.block, free);
+        Heap.init(pool, logged.id.relation.id).noteFreeSpace(logged.id.block, free);
     }
 
     pub fn insert(heap: Heap, tuple: []const u8) Error!TupleId {
@@ -143,7 +143,7 @@ pub const Heap = struct {
             try change(buffer, .insert, 0, tuple);
             break :added .{ buffer.block(), buffer.page().freeSpace() };
         };
-        try heap.free_space.set(block, free);
+        heap.noteFreeSpace(block, free);
         return .{ .block = block, .slot = 0 };
     }
 
@@ -165,8 +165,13 @@ pub const Heap = struct {
             try change(buffer, .delete, id.slot, "");
             break :free buffer.page().freeSpace();
         };
-        try heap.free_space.set(id.block, free);
+        heap.noteFreeSpace(id.block, free);
         return true;
+    }
+
+    /// A change that was made must not look like a failure because of a hint.
+    fn noteFreeSpace(heap: Heap, block: u32, free: u16) void {
+        heap.free_space.set(block, free) catch {};
     }
 
     /// Replaces a row, which may move. Returns null if there is none.

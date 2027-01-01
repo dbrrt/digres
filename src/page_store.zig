@@ -203,9 +203,10 @@ pub const LocalPageStore = struct {
     /// Guards the maps. Not held during page I/O and syncs.
     mutex: Io.Mutex = .init,
     segments: std.AutoHashMapUnmanaged(SegmentId, Segment) = .empty,
-    names_changed: bool = false,
+    /// At first, there may be names that an earlier process did not sync before it was killed.
+    names_changed: bool = true,
 
-    const default_segment_blocks = (1 << 30) / page_size;
+    pub const default_segment_blocks = (1 << 30) / page_size;
     const directory = "base";
 
     const SegmentId = struct { relation: Relation, number: u32 };
