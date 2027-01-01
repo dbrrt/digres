@@ -24,6 +24,7 @@ pub const Resource = enum(u8) {
     wal = 1,
     relation = 2,
     heap = 3,
+    transaction = 4,
     _,
 };
 

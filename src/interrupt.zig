@@ -63,6 +63,26 @@ pub const Interrupt = struct {
             i.wake.waitTimeout(i.io, .{ .deadline = wake_at }) catch {};
         }
     }
+
+    /// Waits until another thread has set `done` and called `notify`. Returns false at `end`.
+    pub fn waitFor(i: *Interrupt, diag: *Diagnostics, done: *const std.atomic.Value(bool), end: ?Io.Clock.Timestamp) Error!bool {
+        while (true) {
+            // Whoever sets it from here on ends the wait below.
+            i.wake.reset();
+            if (done.load(.acquire)) return true;
+            try i.check(diag);
+            if (end) |time| if (time.compare(.lte, .now(i.io, .awake))) return false;
+            const wake_at = if (i.deadline) |deadline| (if (end) |time| (if (deadline.compare(.lt, time)) deadline else time) else deadline) else end;
+            if (wake_at) |time| {
+                i.wake.waitTimeout(i.io, .{ .deadline = time }) catch {};
+            } else i.wake.waitUncancelable(i.io);
+        }
+    }
+
+    /// Makes `waitFor` look again. Safe to call from any thread.
+    pub fn notify(i: *Interrupt) void {
+        i.wake.set(i.io);
+    }
 };
 
 const testing = std.testing;

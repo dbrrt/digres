@@ -13,8 +13,10 @@ const page_size = @import("page.zig").size;
 const recovery = @import("recovery.zig");
 const SqlError = @import("diag.zig").Error;
 const storageFailure = @import("catalog.zig").storageFailure;
+const Transactions = @import("transactions.zig").Transactions;
 const wal_mod = @import("wal.zig");
 const Wal = wal_mod.Wal;
+const Xid = @import("transactions.zig").Xid;
 
 pub const Options = struct {
     /// In bytes.
@@ -37,6 +39,7 @@ pub const Database = struct {
     store: LocalPageStore,
     pool: BufferPool,
     catalog: Catalog,
+    transactions: Transactions,
     /// Held shared by statements that read tables, and exclusively by those that change them.
     lock: Io.RwLock,
     checkpoint_mutex: Io.Mutex,
@@ -65,11 +68,20 @@ pub const Database = struct {
             return diag.fail(.data_corrupted, "the write-ahead log has no checkpoint at position {d}", .{control.checkpoint}));
         errdefer d.close();
 
-        d.replayed_count = recovery.replay(gpa, &d.pool) catch |err| return storageFailure(diag, err);
+        d.transactions.load(files, control.next_xid) catch |err| return recoveryFailure(diag, err);
+        d.replayed_count = recovery.replay(gpa, &d.pool, &d.transactions) catch |err| return recoveryFailure(diag, err);
         if (d.replayed_count > 0) try d.catalog.removeLeftovers(diag);
         // The next crash should not have to replay all this again.
         if (d.replayed_count > 0) try d.checkpoint(diag);
         try d.catalog.load(diag);
+    }
+
+    fn recoveryFailure(diag: *Diagnostics, err: anyerror) SqlError {
+        return switch (err) {
+            error.OutOfMemory => diag.outOfMemory(),
+            error.Corrupt => diag.fail(.data_corrupted, "the write-ahead log or the commit log is damaged", .{}),
+            else => diag.fail(.io_error, "could not access storage: {t}", .{err}),
+        };
     }
 
     /// Takes over the log, also on failure.
@@ -95,6 +107,7 @@ pub const Database = struct {
         d.pool = BufferPool.init(gpa, io, d.store.store(), frame_count) catch return diag.outOfMemory();
         d.pool.wal = &d.wal;
         d.catalog = .init(gpa, &d.pool);
+        d.transactions = .init(io, gpa, &d.wal);
         d.lock = .init;
         d.checkpoint_mutex = .init;
         d.last_checkpoint = Io.Clock.awake.now(io);
@@ -107,10 +120,11 @@ pub const Database = struct {
         d.checkpoint_mutex.lockUncancelable(d.io);
         defer d.checkpoint_mutex.unlock(d.io);
         d.last_checkpoint = Io.Clock.awake.now(d.io);
-        const start = d.storePages() catch |err| return storageFailure(diag, err);
+        const start, const next_xid = d.storeAll() catch |err| return recoveryFailure(diag, err);
 
         var control = d.control;
         control.checkpoint = start;
+        control.next_xid = next_xid;
         try control.save(diag, d.files);
         // The log up to the next checkpoint will probably be as long as the last one.
         const size = @min(start - d.control.checkpoint, d.options.max_wal_size);
@@ -119,8 +133,13 @@ pub const Database = struct {
         d.wal.recycle(start, spare_count) catch |err| return storageFailure(diag, err);
     }
 
-    fn storePages(d: *Database) @import("buffer_pool.zig").Error!u64 {
-        const record = try d.pool.beginCheckpoint();
+    fn storeAll(d: *Database) !struct { u64, Xid } {
+        const record = record: {
+            d.transactions.commit_gate.lockUncancelable(d.io);
+            defer d.transactions.commit_gate.unlock(d.io);
+            break :record try d.pool.beginCheckpoint();
+        };
+        const next_xid = try d.transactions.save(d.files);
         try d.pool.writeAll();
         // After a failed sync, pages may be lost that the pool no longer knows as changed. Only the
         // log still has them, so nothing may go on from here.
@@ -129,7 +148,7 @@ pub const Database = struct {
             return err;
         };
         try d.wal.flush(record.end);
-        return record.start;
+        return .{ record.start, next_xid };
     }
 
     /// Whether enough time has passed or enough has been logged since the last checkpoint.
@@ -151,6 +170,7 @@ pub const Database = struct {
     /// lost. No statement may be running.
     pub fn close(d: *Database) void {
         d.catalog.deinit();
+        d.transactions.deinit();
         d.pool.deinit();
         d.store.deinit();
         d.wal.deinit();

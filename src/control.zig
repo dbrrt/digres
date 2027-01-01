@@ -5,6 +5,7 @@ const Io = std.Io;
 const encoding = @import("encoding.zig");
 const files_mod = @import("files.zig");
 const Files = files_mod.Files;
+const first_xid = @import("transactions.zig").first_xid;
 const Lsn = @import("page.zig").Lsn;
 const Diagnostics = @import("diag.zig").Diagnostics;
 const SqlError = @import("diag.zig").Error;
@@ -12,7 +13,7 @@ const SqlError = @import("diag.zig").Error;
 pub const path = "digres.control";
 
 /// Raised when any persistent format changes.
-pub const format_version = 3;
+pub const format_version = 4;
 
 const magic = "DIGRES\x00\x01";
 const max_len = 512;
@@ -22,6 +23,8 @@ pub const Control = struct {
     system_id: u64,
     /// Where recovery starts.
     checkpoint: Lsn = 0,
+    /// No transaction before the checkpoint has this id or a higher one.
+    next_xid: u64 = first_xid,
 
     pub fn create(io: Io) Control {
         var id: [8]u8 = undefined;
@@ -58,6 +61,7 @@ pub const Control = struct {
         e.int(u32, format_version);
         e.int(u64, control.system_id);
         e.int(u64, control.checkpoint);
+        e.int(u64, control.next_xid);
         e.int(u32, encoding.crc32c(e.written()));
         return e.written();
     }
@@ -79,7 +83,11 @@ pub const Control = struct {
 
     fn decodeFields(bytes: []const u8, start: usize) encoding.Decoder.Error!Control {
         var d: encoding.Decoder = .{ .buffer = bytes, .pos = start };
-        const control: Control = .{ .system_id = try d.int(u64), .checkpoint = try d.int(u64) };
+        const control: Control = .{
+            .system_id = try d.int(u64),
+            .checkpoint = try d.int(u64),
+            .next_xid = try d.int(u64),
+        };
         const expected = encoding.crc32c(bytes[0..d.pos]);
         if (try d.int(u32) != expected or d.remaining() != 0) return error.Corrupt;
         return control;
@@ -101,6 +109,7 @@ test "damage and other versions are refused" {
     try testing.expectEqual(null, try Control.load(&diag, files));
     var control: Control = .create(sim.io());
     control.checkpoint = 1234;
+    control.next_xid = 99;
     try control.save(&diag, files);
     try testing.expectEqual(control, (try Control.load(&diag, files)).?);
 

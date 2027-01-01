@@ -10,11 +10,13 @@ const BufferPool = @import("buffer_pool.zig").BufferPool;
 const heap_mod = @import("heap.zig");
 const Heap = heap_mod.Heap;
 const page_log = @import("page_log.zig");
+const transactions_mod = @import("transactions.zig");
+const Transactions = transactions_mod.Transactions;
 const wal_mod = @import("wal.zig");
 
 /// Replays the log of the pool from the last checkpoint. Returns the number of changes. It can
 /// stop anywhere and start again.
-pub fn replay(gpa: Allocator, pool: *BufferPool) heap_mod.Error!u64 {
+pub fn replay(gpa: Allocator, pool: *BufferPool, transactions: *Transactions) (heap_mod.Error || transactions_mod.Error)!u64 {
     const wal = pool.wal.?;
     var reader: wal_mod.Reader = try .init(gpa, wal.files, wal.system_id, wal.segment_size, wal.redo.load(.acquire));
     defer reader.deinit();
@@ -34,6 +36,7 @@ pub fn replay(gpa: Allocator, pool: *BufferPool) heap_mod.Error!u64 {
                 try Heap.init(pool, id).redoFiles(change);
                 _ = missing.remove(id);
             },
+            .transaction => try transactions.redo(record.kind, record.payload),
             .heap => {
                 const change = try page_log.Change.decode(record.payload);
                 Heap.redo(pool, change, record.kind, record.end) catch |err| {
@@ -46,6 +49,7 @@ pub fn replay(gpa: Allocator, pool: *BufferPool) heap_mod.Error!u64 {
         count += 1;
     }
     if (missing.count() > 0) return error.NotFound;
+    transactions.endRecovery();
     return count;
 }
 
@@ -156,7 +160,9 @@ test "no page is stored before its log, and replaying twice gives the same pages
             var pool: BufferPool = try .init(testing.allocator, testing.io, store.store(), 6);
             defer pool.deinit();
             pool.wal = &wal;
-            _ = try replay(testing.allocator, &pool);
+            var transactions: Transactions = .init(sim.io(), testing.allocator, null);
+            defer transactions.deinit();
+            _ = try replay(testing.allocator, &pool, &transactions);
             try pool.flush();
             result.* = try snapshot(arena.allocator(), store.store());
         }
