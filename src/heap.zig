@@ -1,4 +1,6 @@
 //! Rows of a table, in no order, on slotted pages.
+//!
+//! Every change goes through `apply`, now and in recovery. Free space maps are not logged.
 
 const std = @import("std");
 const page_mod = @import("page.zig");
@@ -6,7 +8,9 @@ const Page = page_mod.Page;
 const buffer_pool = @import("buffer_pool.zig");
 const BufferPool = buffer_pool.BufferPool;
 const FreeSpaceMap = @import("free_space.zig").FreeSpaceMap;
+const page_log = @import("page_log.zig");
 const Relation = @import("page_store.zig").Relation;
+const wal_mod = @import("wal.zig");
 const TupleId = @import("tuple.zig").TupleId;
 
 /// Stored in the page header.
@@ -16,6 +20,20 @@ pub const PageKind = enum(u8) {
 };
 
 pub const Error = buffer_pool.Error || error{TupleTooLong};
+
+/// Kinds of log records of `Resource.heap`. The data is the slot and the new row.
+const Change = enum(u8) {
+    insert = 1,
+    delete = 2,
+    /// By one of the same length.
+    replace = 3,
+};
+
+/// Kinds of log records of `Resource.relation`. The payload is the relation.
+pub const FileChange = enum(u8) {
+    create = 1,
+    drop = 2,
+};
 
 pub const Heap = struct {
     pool: *BufferPool,
@@ -30,16 +48,72 @@ pub const Heap = struct {
         };
     }
 
+    /// The id must not belong to another table, but there may be files that a crash left.
     pub fn create(heap: Heap) Error!void {
-        try heap.pool.store.create(heap.free_space.relation);
-        try heap.pool.store.create(heap.relation);
+        heap.pool.files_mutex.lockUncancelable(heap.pool.io);
+        defer heap.pool.files_mutex.unlock(heap.pool.io);
+        _ = try heap.logFiles(.create);
+        try heap.redoFiles(.create);
     }
 
     pub fn drop(heap: Heap) Error!void {
+        heap.pool.files_mutex.lockUncancelable(heap.pool.io);
+        defer heap.pool.files_mutex.unlock(heap.pool.io);
+        // Files do not wait for the log, as pages do.
+        if (try heap.logFiles(.drop)) |range| try heap.pool.wal.?.flush(range.end);
+        try heap.redoFiles(.drop);
+    }
+
+    fn logFiles(heap: Heap, kind: FileChange) Error!?wal_mod.Range {
+        const wal = heap.pool.wal orelse return null;
+        var payload: [4]u8 = undefined;
+        std.mem.writeInt(u32, &payload, heap.relation.id, .little);
+        return try wal.append(.relation, @intFromEnum(kind), &payload);
+    }
+
+    pub fn redoFiles(heap: Heap, kind: FileChange) Error!void {
         for ([_]Relation{ heap.relation, heap.free_space.relation }) |relation| {
             heap.pool.discard(relation, 0);
-            try heap.pool.store.drop(relation);
+            heap.pool.store.drop(relation) catch |err| if (err != error.NotFound) return err;
+            if (kind == .create) try heap.pool.store.create(relation);
         }
+    }
+
+    /// Logs and makes a change.
+    fn change(buffer: buffer_pool.Buffer, kind: Change, slot: page_mod.Slot, tuple: []const u8) Error!void {
+        var slot_bytes: [2]u8 = undefined;
+        std.mem.writeInt(u16, &slot_bytes, slot, .little);
+        const page = try page_log.begin(buffer, @intFromEnum(PageKind.heap), .heap, @intFromEnum(kind), .{ &slot_bytes, tuple });
+        apply(page, kind, slot, tuple) catch unreachable;
+    }
+
+    fn apply(page: *Page, kind: Change, slot: page_mod.Slot, tuple: []const u8) error{Corrupt}!void {
+        switch (kind) {
+            .insert => if (tuple.len == 0 or !page.insertAt(slot, tuple)) return error.Corrupt,
+            .delete => {
+                if (page.item(slot) == null) return error.Corrupt;
+                page.delete(slot);
+            },
+            .replace => {
+                const old = page.itemMut(slot) orelse return error.Corrupt;
+                if (old.len != tuple.len) return error.Corrupt;
+                @memcpy(old, tuple);
+            },
+        }
+    }
+
+    /// Makes a change from the log, unless the page has it.
+    pub fn redo(pool: *BufferPool, logged: page_log.Change, kind_byte: u8, end: page_mod.Lsn) Error!void {
+        const kind = std.enums.fromInt(Change, kind_byte) orelse return error.Corrupt;
+        if (logged.data.len < 2) return error.Corrupt;
+        const free = free: {
+            const buffer = try logged.open(pool, end) orelse return;
+            defer buffer.release();
+            const page = buffer.pageMut();
+            try apply(page, kind, std.mem.readInt(u16, logged.data[0..2], .little), logged.data[2..]);
+            break :free page.freeSpace();
+        };
+        try FreeSpaceMap.init(pool, logged.id.relation.id).set(logged.id.block, free);
     }
 
     pub fn insert(heap: Heap, tuple: []const u8) Error!TupleId {
@@ -52,9 +126,10 @@ pub const Heap = struct {
                     return err;
                 };
                 defer buffer.release();
-                if (buffer.page().isNew()) buffer.pageMut().init(@intFromEnum(PageKind.heap));
                 if (tuple.len <= buffer.page().freeSpace()) {
-                    return .{ .block = block, .slot = buffer.pageMut().insert(tuple).? };
+                    const slot = buffer.page().unusedSlot();
+                    try change(buffer, .insert, slot, tuple);
+                    return .{ .block = block, .slot = slot };
                 }
                 break :free buffer.page().freeSpace();
             };
@@ -62,14 +137,14 @@ pub const Heap = struct {
             try heap.free_space.set(block, free);
         }
 
-        const buffer = try heap.pool.extend(heap.relation);
-        const page = buffer.pageMut();
-        page.init(@intFromEnum(PageKind.heap));
-        const id: TupleId = .{ .block = buffer.block(), .slot = page.insert(tuple).? };
-        const free = page.freeSpace();
-        buffer.release();
-        try heap.free_space.set(id.block, free);
-        return id;
+        const block, const free = added: {
+            const buffer = try heap.pool.extend(heap.relation);
+            defer buffer.release();
+            try change(buffer, .insert, 0, tuple);
+            break :added .{ buffer.block(), buffer.page().freeSpace() };
+        };
+        try heap.free_space.set(block, free);
+        return .{ .block = block, .slot = 0 };
     }
 
     /// Copies a row into `buffer`, or returns null if there is none.
@@ -87,9 +162,8 @@ pub const Heap = struct {
             const buffer = try heap.pool.get(.{ .relation = heap.relation, .block = id.block }, .exclusive);
             defer buffer.release();
             if (buffer.page().item(id.slot) == null) return false;
-            const page = buffer.pageMut();
-            page.delete(id.slot);
-            break :free page.freeSpace();
+            try change(buffer, .delete, id.slot, "");
+            break :free buffer.page().freeSpace();
         };
         try heap.free_space.set(id.block, free);
         return true;
@@ -103,7 +177,7 @@ pub const Heap = struct {
             defer buffer.release();
             const old = buffer.page().item(id.slot) orelse return null;
             if (old.len == tuple.len) {
-                @memcpy(buffer.pageMut().itemMut(id.slot).?, tuple);
+                try change(buffer, .replace, id.slot, tuple);
                 return id;
             }
         }

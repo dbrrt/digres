@@ -5,6 +5,8 @@
 //!
 //! A thread that holds one page may ask for another, but all threads must take them in the same
 //! order. The pool itself never waits for a latch in order to free a frame.
+//!
+//! With a log, no page is written before the log is durable up to the LSN of the page.
 
 const std = @import("std");
 const Io = std.Io;
@@ -14,6 +16,8 @@ const page_store = @import("page_store.zig");
 const PageId = page_store.PageId;
 const PageStore = page_store.PageStore;
 const Relation = page_store.Relation;
+const wal_mod = @import("wal.zig");
+const Wal = wal_mod.Wal;
 
 pub const Error = page_store.Error || error{
     /// Every frame is pinned.
@@ -42,6 +46,7 @@ pub const BufferPool = struct {
     gpa: Allocator,
     io: Io,
     store: PageStore,
+    wal: ?*Wal = null,
     frames: []Frame,
     pages: []Page,
     /// Guards the map and parts of the frames. Never held during I/O or while waiting for a latch.
@@ -49,6 +54,15 @@ pub const BufferPool = struct {
     map: std.AutoHashMapUnmanaged(PageId, u32) = .empty,
     hand: u32 = 0,
     extend_mutex: Io.Mutex = .init,
+    /// Held from logging that files come or go until it is done.
+    files_mutex: Io.Mutex = .init,
+
+    /// Frames that got another page since the last `writeAhead`.
+    reused: std.atomic.Value(u32) = .init(0),
+    /// Frames expected to be reused until the next `writeAhead`.
+    demand: u32 = 0,
+    /// Pages that had to be written by someone who needed the frame.
+    evict_write_count: std.atomic.Value(u64) = .init(0),
 
     pub fn init(gpa: Allocator, io: Io, store: PageStore, frame_count: u32) Allocator.Error!BufferPool {
         const frames = try gpa.alloc(Frame, frame_count);
@@ -77,6 +91,11 @@ pub const BufferPool = struct {
     /// Like `get`, but a damaged page comes back zeroed. For data that can be built again.
     pub fn getOrBlank(pool: *BufferPool, id: PageId, mode: Mode) Error!Buffer {
         return pool.fetch(id, mode, .store_or_blank);
+    }
+
+    /// Like `get`, but does not read the page, since the caller replaces all of it.
+    pub fn getToReplace(pool: *BufferPool, id: PageId) Error!Buffer {
+        return pool.fetch(id, .exclusive, .blank);
     }
 
     /// Adds a zeroed block to a relation. The caller must initialize it.
@@ -121,8 +140,24 @@ pub const BufferPool = struct {
         }
     }
 
+    /// Begins a checkpoint in the log. It is complete once all pages are durable that are changed
+    /// now, and the control file names the start of the record.
+    pub fn beginCheckpoint(pool: *BufferPool) Error!wal_mod.Range {
+        // Files have no LSN, so recovery could not tell that a change before the checkpoint is
+        // still missing.
+        pool.files_mutex.lockUncancelable(pool.io);
+        defer pool.files_mutex.unlock(pool.io);
+        return pool.wal.?.beginCheckpoint();
+    }
+
     /// Writes all changed pages and makes them durable. The caller must not hold any page.
     pub fn flush(pool: *BufferPool) Error!void {
+        try pool.writeAll();
+        try pool.store.sync();
+    }
+
+    /// Writes all pages that are changed now. The caller must not hold any page.
+    pub fn writeAll(pool: *BufferPool) Error!void {
         for (pool.frames, 0..) |*frame, index| {
             if (!frame.dirty.load(.acquire)) continue;
             pool.mutex.lockUncancelable(pool.io);
@@ -134,7 +169,38 @@ pub const BufferPool = struct {
             defer buffer.release();
             try pool.writeBack(buffer.index);
         }
-        try pool.store.sync();
+    }
+
+    /// Writes changed pages that will soon have to make room, so that whoever needs the room does
+    /// not have to. Called regularly, from one thread. Returns the number of written pages.
+    pub fn writeAhead(pool: *BufferPool, max_writes: u32) Error!u32 {
+        const reused = pool.reused.swap(0, .monotonic);
+        pool.demand = @max(reused, pool.demand - pool.demand / 8);
+        var wanted = @as(u64, pool.demand) * 2;
+        var written: u32 = 0;
+
+        pool.mutex.lockUncancelable(pool.io);
+        defer pool.mutex.unlock(pool.io);
+        const start = pool.hand;
+        for (0..pool.frames.len) |i| {
+            if (wanted == 0 or written == max_writes) break;
+            const index: u32 = @intCast((start + i) % pool.frames.len);
+            const frame = &pool.frames[index];
+            if (frame.pins > 0 or frame.usage > 1) continue;
+            wanted -= 1;
+            if (!frame.dirty.load(.acquire)) continue;
+            frame.pins += 1;
+            pool.mutex.unlock(pool.io);
+            defer {
+                pool.mutex.lockUncancelable(pool.io);
+                frame.pins -= 1;
+            }
+            if (!frame.latch.tryLockShared(pool.io)) continue;
+            defer frame.latch.unlockShared(pool.io);
+            try pool.writeBack(index);
+            written += 1;
+        }
+        return written;
     }
 
     const Source = enum { store, store_or_blank, blank };
@@ -169,10 +235,12 @@ pub const BufferPool = struct {
                 if (!frame.latch.tryLockShared(pool.io)) continue;
                 defer frame.latch.unlockShared(pool.io);
                 try pool.writeBack(index);
+                _ = pool.evict_write_count.fetchAdd(1, .monotonic);
                 continue;
             }
 
             if (frame.id) |old| _ = pool.map.remove(old);
+            _ = pool.reused.fetchAdd(1, .monotonic);
             pool.map.putAssumeCapacity(id, index);
             frame.id = id;
             frame.pins = 1;
@@ -233,6 +301,7 @@ pub const BufferPool = struct {
         // Sealing changes the page, and there may be readers.
         var page = pool.pages[index];
         const id = frame.id.?;
+        if (pool.wal) |wal| try wal.flush(page.lsn());
         page.seal(id.block);
         try pool.store.write(id, &page);
         frame.dirty.store(false, .release);
@@ -262,9 +331,13 @@ pub const Buffer = struct {
         return &buffer.pool.pages[buffer.index];
     }
 
+    pub fn id(buffer: Buffer) PageId {
+        // The pin keeps it from changing.
+        return buffer.pool.frames[buffer.index].id.?;
+    }
+
     pub fn block(buffer: Buffer) u32 {
-        // The pin keeps the id from changing.
-        return buffer.pool.frames[buffer.index].id.?.block;
+        return buffer.id().block;
     }
 
     pub fn release(buffer: Buffer) void {
@@ -362,6 +435,34 @@ test "threads share a dataset ten times the pool" {
         total += Stress.counters(&page)[0];
     }
     try testing.expectEqual(threads * stress.rounds / 2, total);
+}
+
+test "pages written ahead spare those who need a frame" {
+    var memory: page_store.MemoryPageStore = .init(testing.allocator, testing.io);
+    defer memory.deinit();
+    var pool: BufferPool = try .init(testing.allocator, testing.io, memory.store(), 200);
+    defer pool.deinit();
+    const relation: Relation = .{ .id = 1 };
+    try memory.store().create(relation);
+    try memory.store().resize(relation, 2000);
+
+    var prng: std.Random.DefaultPrng = .init(1);
+    var written: u32 = 0;
+    for (0..1000) |_| {
+        for (0..20) |_| {
+            const buffer = try pool.get(.{ .relation = relation, .block = prng.random().uintLessThan(u32, 2000) }, .exclusive);
+            defer buffer.release();
+            buffer.pageMut().init(1);
+        }
+        written += try pool.writeAhead(1000);
+    }
+    // Nine in ten of the 20,000 accesses need a frame.
+    try testing.expect(written > 10_000);
+    try testing.expect(pool.evict_write_count.load(.monotonic) < 1000);
+
+    // Without demand, there is nothing to do.
+    for (0..50) |_| _ = try pool.writeAhead(1000);
+    try testing.expectEqual(0, try pool.writeAhead(1000));
 }
 
 test "failures leave the pool usable" {

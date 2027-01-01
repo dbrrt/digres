@@ -294,6 +294,11 @@ pub const Wal = struct {
         return w.inserted;
     }
 
+    /// Bytes of log that recovery has to read, apart from the checkpoint record.
+    pub fn sizeSinceCheckpoint(w: *Wal) u64 {
+        return w.end() - w.redo.load(.acquire) - header_len;
+    }
+
     /// Adds a record. It is durable after `flush` of its end.
     pub fn append(w: *Wal, resource: Resource, kind: u8, payload: []const u8) Error!Range {
         return (try w.insert(resource, kind, &.{payload}, .always)).?;
@@ -417,6 +422,8 @@ pub const Wal = struct {
         defer w.write_mutex.unlock(w.io);
         const names = w.files.list(w.gpa, directory) catch |err| return mapError(err);
         defer Files.freeList(w.gpa, names);
+        // Otherwise the log could go on in a segment whose new name is not durable.
+        errdefer w.fail();
 
         const first_needed = redo / w.segment_size;
         const current = w.written.load(.acquire) / w.segment_size;

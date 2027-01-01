@@ -198,7 +198,9 @@ pub const LocalPageStore = struct {
     io: Io,
     files: Files,
     segment_blocks: u32,
-    /// Guards the maps. Not held during page I/O.
+    /// Keeps files open while they are synced. Taken before `mutex`.
+    sync_mutex: Io.Mutex = .init,
+    /// Guards the maps. Not held during page I/O and syncs.
     mutex: Io.Mutex = .init,
     segments: std.AutoHashMapUnmanaged(SegmentId, Segment) = .empty,
     names_changed: bool = false,
@@ -296,17 +298,28 @@ pub const LocalPageStore = struct {
     }
 
     fn drop(ctx: *anyopaque, relation: Relation) Error!void {
+        const self: *LocalPageStore = @ptrCast(@alignCast(ctx));
+        self.sync_mutex.lockUncancelable(self.io);
+        defer self.sync_mutex.unlock(self.io);
         const l = lock(ctx);
         defer l.mutex.unlock(l.io);
-        const blocks = try l.countBlocks(relation);
-        // The first segment goes last: while it exists, a failed drop can be repeated.
-        var number = blocks / l.segment_blocks;
-        while (number > 0) : (number -= 1) {
-            l.deleteSegment(.{ .relation = relation, .number = number }) catch |err| {
-                if (err != error.NotFound) return err;
+        // After a crash there may be gaps between the segments, so look for all of them.
+        const names = l.files.list(l.gpa, directory) catch |err| return mapError(err);
+        defer Files.freeList(l.gpa, names);
+        var buffer: PathBuffer = undefined;
+        const first = pathOf(&buffer, .{ .relation = relation, .number = 0 })[directory.len + 1 ..];
+        var was_found = false;
+        for (names) |name| {
+            if (!std.mem.startsWith(u8, name, first)) continue;
+            const rest = name[first.len..];
+            const number = if (rest.len == 0) 0 else number: {
+                if (rest[0] != '.') continue;
+                break :number std.fmt.parseInt(u32, rest[1..], 10) catch continue;
             };
+            try l.deleteSegment(.{ .relation = relation, .number = number });
+            was_found = true;
         }
-        try l.deleteSegment(.{ .relation = relation, .number = 0 });
+        if (!was_found) return error.NotFound;
     }
 
     fn exists(ctx: *anyopaque, relation: Relation) Error!bool {
@@ -339,9 +352,21 @@ pub const LocalPageStore = struct {
     }
 
     fn resize(ctx: *anyopaque, relation: Relation, blocks: u32) Error!void {
+        const self: *LocalPageStore = @ptrCast(@alignCast(ctx));
+        {
+            const l = lock(ctx);
+            defer l.mutex.unlock(l.io);
+            const old = try l.countBlocks(relation);
+            if (blocks >= old) return l.setBlocks(relation, old, blocks);
+        }
+        self.sync_mutex.lockUncancelable(self.io);
+        defer self.sync_mutex.unlock(self.io);
         const l = lock(ctx);
         defer l.mutex.unlock(l.io);
-        const old = try l.countBlocks(relation);
+        return l.setBlocks(relation, try l.countBlocks(relation), blocks);
+    }
+
+    fn setBlocks(l: *LocalPageStore, relation: Relation, old: u32, blocks: u32) Error!void {
         const last = blocks / l.segment_blocks;
 
         // Each step leaves full segments before a partial one, so the size is always readable.
@@ -388,18 +413,43 @@ pub const LocalPageStore = struct {
     }
 
     fn sync(ctx: *anyopaque) Error!void {
-        const l = lock(ctx);
-        defer l.mutex.unlock(l.io);
-        var segments = l.segments.valueIterator();
-        while (segments.next()) |segment| {
-            if (!segment.dirty) continue;
-            segment.file.sync() catch |err| return mapError(err);
-            segment.dirty = false;
-        }
-        if (l.names_changed) {
-            l.files.syncDir(directory) catch |err| return mapError(err);
+        const self: *LocalPageStore = @ptrCast(@alignCast(ctx));
+        self.sync_mutex.lockUncancelable(self.io);
+        defer self.sync_mutex.unlock(self.io);
+
+        var dirty: std.ArrayList(SegmentId) = .empty;
+        defer dirty.deinit(self.gpa);
+        var names_changed = false;
+        {
+            const l = lock(ctx);
+            defer l.mutex.unlock(l.io);
+            var segments = l.segments.iterator();
+            while (segments.next()) |entry| if (entry.value_ptr.dirty) try dirty.append(l.gpa, entry.key_ptr.*);
+            names_changed = l.names_changed;
             l.names_changed = false;
         }
+        errdefer if (names_changed) {
+            const l = lock(ctx);
+            defer l.mutex.unlock(l.io);
+            l.names_changed = true;
+        };
+        for (dirty.items) |id| {
+            const file = self.setDirty(id, false);
+            file.sync() catch |err| {
+                _ = self.setDirty(id, true);
+                return mapError(err);
+            };
+        }
+        if (names_changed) self.files.syncDir(directory) catch |err| return mapError(err);
+    }
+
+    /// The segment must be open.
+    fn setDirty(l: *LocalPageStore, id: SegmentId, dirty: bool) files_mod.File {
+        l.mutex.lockUncancelable(l.io);
+        defer l.mutex.unlock(l.io);
+        const segment = l.segments.getPtr(id).?;
+        segment.dirty = dirty;
+        return segment.file;
     }
 };
 

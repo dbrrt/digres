@@ -59,8 +59,9 @@ pub const Page = struct {
     }
 
     /// Call just before the page goes to storage. The block number is part of the checksum, so
-    /// that a page written to the wrong place is found.
+    /// that a page written to the wrong place is found. A new page stays all zero.
     pub fn seal(page: *Page, block: u32) void {
+        if (page.isNew()) return;
         std.mem.writeInt(u32, page.bytes[checksum_at..][0..4], page.checksum(block), .little);
     }
 
@@ -104,6 +105,11 @@ pub const Page = struct {
         return page.bytes[header_size..];
     }
 
+    /// The bytes between slots and items. They mean nothing.
+    pub fn hole(page: *const Page) struct { start: u16, end: u16 } {
+        return .{ .start = page.get16(lower_at), .end = page.get16(upper_at) };
+    }
+
     /// Number of slots, including unused ones. A new page has none.
     pub fn slotCount(page: *const Page) u16 {
         return (page.get16(lower_at) -| header_size) / slot_size;
@@ -137,11 +143,15 @@ pub const Page = struct {
     pub fn insert(page: *Page, bytes: []const u8) ?Slot {
         std.debug.assert(bytes.len > 0);
         if (bytes.len > page.freeSpace()) return null;
-        const slot: Slot = for (0..page.slotCount()) |i| {
-            if (page.itemStart(@intCast(i)) == 0) break @intCast(i);
-        } else page.slotCount();
+        const slot = page.unusedSlot();
         page.place(slot, bytes);
         return slot;
+    }
+
+    /// The slot that `insert` takes.
+    pub fn unusedSlot(page: *const Page) Slot {
+        for (0..page.slotCount()) |i| if (page.itemStart(@intCast(i)) == 0) return @intCast(i);
+        return page.slotCount();
     }
 
     /// Adds an item in a chosen unused slot, as recovery needs. Returns false if it does not fit.
