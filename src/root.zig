@@ -65,6 +65,7 @@ pub const type_names = @import("type_names.zig");
 pub const type_registry = @import("type_registry.zig");
 pub const type_registry_test = @import("type_registry_test.zig");
 pub const value = @import("value.zig");
+pub const wal = @import("wal.zig");
 
 test {
     // Makes the tests of every file above run.
