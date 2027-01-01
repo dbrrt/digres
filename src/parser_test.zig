@@ -3,6 +3,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
+const deparser = @import("deparser.zig");
 const parser = @import("parser.zig");
 const Diagnostics = @import("diag.zig").Diagnostics;
 const SqlState = @import("diag.zig").SqlState;
@@ -363,6 +364,63 @@ test "statements are accepted" {
     try testing.expectEqual(0, failures);
 }
 
+/// Writes the tree as SQL and parses that. True if the trees are the same.
+fn survivesDeparsing(diag: *Diagnostics, arena: Allocator, s: ast.Statement) !bool {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try deparser.statement(&text.writer, s.kind);
+    const again = parser.parse(diag, arena, text.written()) catch {
+        // Parentheses can make text more complex than the limit.
+        if (diag.report.?.state == .statement_too_complex) return true;
+        std.debug.print("does not parse: {s}\n  {s} at {?d}\n", .{ text.written(), diag.report.?.message, diag.report.?.position });
+        return false;
+    };
+    if (again.len == 1 and ast.eql(s, again[0])) return true;
+    std.debug.print("another tree: {s}\n", .{text.written()});
+    return false;
+}
+
+test "deparsed statements parse to the same tree" {
+    const more = [_][]const u8{
+        "select (ROW(1)), $1[1].a, ((a)).b, (a.b)[1:2].c, (select 1)[1], a[b::int:c], - (- 1), (-1)::int, (-1.5) ^ 2",
+        "select a::pg_catalog.bpchar, a::bpchar(3), a::pg_catalog.float4(3), a::interval(3), setof.x, a.b%type from setof",
+        "select \"rollup\"(a), \"SELECT\".\"a\"\"b\", 'it''s \\ x' from t group by \"rollup\"(a), row(a, b), (a, b), ((row(a))), rollup ((row()), (a, b), row(c, d))",
+        "select sum(a) over (\"rows\" order by b), sum(a) over \"rows\", sum(a) over (rows (unbounded) preceding) from t",
+        "select * from (a join b on true) as j (x) join (c cross join d) using (x), lateral rows from (current_date, f(1)) as (x int collate \"C\")",
+        "insert into t with a as (select 1) select * from a",
+        "((select 1) union (select 2 limit 1) union all values (3)) limit 5",
+        "select 1 where a = any ((select 1) union select 2) or b = all ((a))",
+    };
+    var failures: usize = 0;
+    for (accepted ++ more) |source| {
+        var f: Fixture = .init();
+        defer f.deinit();
+        const s = (f.parse(source) catch {
+            failures += 1;
+            continue;
+        })[0];
+        if (deparser.isSupported(s.kind) and !try survivesDeparsing(&f.diag, f.arena.allocator(), s)) failures += 1;
+    }
+    try testing.expectEqual(0, failures);
+}
+
+test "deparsed text" {
+    const cases = [_][2][]const u8{
+        .{ "a+1*2", "a + (1 * 2)" },
+        .{ "cast(a as int[])", "a::integer[]" },
+        .{ "a::varchar(3)::timestamp(2) with time zone", "(a::character varying(3))::timestamp(2) with time zone" },
+        .{ "not a and b is not null", "(NOT a) AND (b IS NOT NULL)" },
+        .{ "count ( * )", "count(*)" },
+        .{ "x in (1,2) ", "x IN (1, 2)" },
+    };
+    for (cases) |case| {
+        var f: Fixture = .init();
+        defer f.deinit();
+        var text: std.Io.Writer.Allocating = .init(f.arena.allocator());
+        try deparser.expression(&text.writer, try f.expr(case[0]));
+        try testing.expectEqualStrings(case[1], text.written());
+    }
+}
+
 test "several statements" {
     var f: Fixture = .init();
     defer f.deinit();
@@ -519,7 +577,10 @@ test "random input does not crash" {
         }
         errdefer std.debug.print("{s}\n", .{text.items});
         if (parser.parse(&diag, arena.allocator(), text.items)) |statements| {
-            for (statements) |s| try testing.expect(s.pos <= s.end and s.end <= text.items.len);
+            for (statements) |s| {
+                try testing.expect(s.pos <= s.end and s.end <= text.items.len);
+                if (deparser.isSupported(s.kind)) try testing.expect(try survivesDeparsing(&diag, arena.allocator(), s));
+            }
         } else |_| {
             const position = diag.report.?.position orelse continue;
             try testing.expect(position >= 1 and position <= text.items.len + 1);

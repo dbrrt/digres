@@ -11,6 +11,7 @@ pub const config = @import("config.zig");
 pub const connection = @import("connection.zig");
 pub const control = @import("control.zig");
 pub const credentials = @import("credentials.zig");
+pub const deparser = @import("deparser.zig");
 pub const diag = @import("diag.zig");
 pub const encoding = @import("encoding.zig");
 pub const files = @import("files.zig");
