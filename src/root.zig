@@ -36,6 +36,7 @@ pub const parse_query = @import("parse_query.zig");
 pub const parse_utility = @import("parse_utility.zig");
 pub const parser = @import("parser.zig");
 pub const parser_test = @import("parser_test.zig");
+pub const precise_math = @import("precise_math.zig");
 pub const protocol = @import("protocol.zig");
 pub const registry = @import("registry.zig");
 pub const resolve = @import("resolve.zig");
@@ -48,6 +49,9 @@ pub const setting_checks = @import("setting_checks.zig");
 pub const sim = @import("sim.zig");
 pub const transaction_block = @import("transaction_block.zig");
 pub const tuple = @import("tuple.zig");
+pub const type_registry = @import("type_registry.zig");
+pub const type_registry_test = @import("type_registry_test.zig");
+pub const value = @import("value.zig");
 
 test {
     // Makes the tests of every file above run.
