@@ -38,6 +38,7 @@ pub const keywords = @import("keywords.zig");
 pub const layered_backpressure = @import("layered/backpressure.zig");
 pub const layered_branch = @import("layered/branch.zig");
 pub const layered_cache = @import("layered/cache.zig");
+pub const layered_chaos_test = @import("layered/chaos_test.zig");
 pub const layered_compact = @import("layered/compact.zig");
 pub const layered_encryption = @import("layered/encryption.zig");
 pub const layered_format = @import("layered/format.zig");
