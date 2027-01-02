@@ -11,9 +11,11 @@ const Control = @import("control.zig").Control;
 const Diagnostics = @import("diag.zig").Diagnostics;
 const Files = @import("files.zig").Files;
 const DiskCache = @import("layered/cache.zig").DiskCache;
+const UploadBackpressure = @import("layered/backpressure.zig").UploadBackpressure;
 const compact_mod = @import("layered/compact.zig");
 const LayerReader = @import("layered/layer.zig").LayerReader;
 const ManifestStore = @import("layered/manifest.zig").ManifestStore;
+const StorageMetrics = @import("layered/metrics.zig").StorageMetrics;
 const LayeredPageStore = @import("layered/store.zig").LayeredPageStore;
 const wal_upload = @import("layered/wal_upload.zig");
 const WalUploader = wal_upload.WalUploader;
@@ -39,6 +41,13 @@ pub const S3Options = struct {
     wal_upload_batch_size: usize = 1 << 20,
     wal_upload_interval: Io.Duration = .fromMilliseconds(200),
     compaction_threshold: u32 = 8,
+    compaction_size_ratio: u32 = 4,
+    read_ahead_pages: u32 = 32,
+    max_local_wal_bytes: u64 = 0,
+    branch: ?[]const u8 = null,
+    record_history: bool = false,
+    pitr_retention: Io.Duration = .zero,
+    metrics: ?*StorageMetrics = null,
 };
 
 pub const Options = struct {
@@ -58,6 +67,7 @@ pub const LayeredStore = struct {
     disk_cache: ?DiskCache = null,
     reader: LayerReader,
     uploader: WalUploader,
+    backpressure: UploadBackpressure,
     page_store: LayeredPageStore,
 };
 
@@ -109,7 +119,10 @@ pub const Database = struct {
         var wal = Wal.create(gpa, io, files, control.system_id, options.wal) catch |err| return storageFailure(diag, err);
         var d: Database = undefined;
         if (options.s3) |s3| {
-            const manifest = ManifestStore.create(gpa, io, s3.blob_store, control.system_id, control.next_xid) catch |err| {
+            const manifest = ManifestStore.createWithOptions(gpa, io, s3.blob_store, control.system_id, control.next_xid, .{
+                .branch = s3.branch,
+                .record_history = s3.record_history or s3.pitr_retention.nanoseconds > 0,
+            }) catch |err| {
                 wal.deinit();
                 return manifestFailure(diag, err);
             };
@@ -153,7 +166,10 @@ pub const Database = struct {
         options: Options,
         s3: S3Options,
     ) SqlError!void {
-        var manifest = ManifestStore.openAndTakeOver(gpa, io, s3.blob_store) catch |err| return manifestFailure(diag, err);
+        var manifest = ManifestStore.openAndTakeOverWithOptions(gpa, io, s3.blob_store, .{
+            .branch = s3.branch,
+            .record_history = s3.record_history or s3.pitr_retention.nanoseconds > 0,
+        }) catch |err| return manifestFailure(diag, err);
         errdefer manifest.deinit();
 
         var snap = manifest.snapshot(gpa) catch return diag.outOfMemory();
@@ -307,6 +323,7 @@ pub const Database = struct {
                 .max_batch_bytes = s3.wal_upload_batch_size,
                 .max_batch_age = s3.wal_upload_interval,
             }),
+            .backpressure = undefined,
             .page_store = undefined,
         } };
         // Ownership of manifest and disk_cache moved into `d.store`.
@@ -315,20 +332,38 @@ pub const Database = struct {
         errdefer d.store.layered.manifest.deinit();
         errdefer if (d.store.layered.disk_cache) |*dc| dc.deinit();
 
+        if (d.store.layered.disk_cache) |*dc| {
+            dc.attachMetrics(s3.metrics);
+        }
+
         const dc_ptr: ?*DiskCache = if (d.store.layered.disk_cache) |*dc| dc else null;
         d.store.layered.reader = LayerReader.init(gpa, io, s3.blob_store, dc_ptr);
         errdefer d.store.layered.reader.deinit();
 
-        d.store.layered.page_store = LayeredPageStore.init(
+        d.store.layered.page_store = LayeredPageStore.initWithOptions(
             gpa,
             io,
             s3.blob_store,
             &d.store.layered.manifest,
             &d.store.layered.reader,
+            .{ .max_window_pages = s3.read_ahead_pages },
         ) catch return diag.outOfMemory();
         errdefer d.store.layered.page_store.deinit();
 
         d.store.layered.page_store.attachWal(&d.wal, &d.store.layered.uploader);
+        d.store.layered.backpressure = UploadBackpressure.init(
+            gpa,
+            io,
+            files,
+            options.wal.segment_size,
+            &d.store.layered.manifest,
+            &d.store.layered.uploader,
+            .{ .max_local_wal_bytes = s3.max_local_wal_bytes },
+        );
+        d.store.layered.backpressure.attachPageStoreDrain(&d.store.layered.page_store);
+        if (s3.max_local_wal_bytes > 0) {
+            d.wal.backpressure = d.store.layered.backpressure.walHook();
+        }
         if (s3.commit_durability == .remote) {
             d.wal.remote_sync = d.store.layered.page_store.remoteSync();
         }
@@ -362,7 +397,10 @@ pub const Database = struct {
         // The log up to the next checkpoint will probably be as long as the last one.
         const size = @min(start - d.control.checkpoint, d.options.max_wal_size);
         d.control = control;
-        const spare_count: u32 = @intCast(size / d.options.wal.segment_size + 1);
+        const spare_count: u32 = if (d.options.s3) |s3|
+            (if (s3.max_local_wal_bytes > 0) @as(u32, 0) else @as(u32, @intCast(size / d.options.wal.segment_size + 1)))
+        else
+            @intCast(size / d.options.wal.segment_size + 1);
         d.wal.recycle(start, spare_count) catch |err| return storageFailure(diag, err);
     }
 
@@ -417,16 +455,20 @@ pub const Database = struct {
         switch (d.store) {
             .local => return .{ .compacted = false },
             .layered => |*l| {
-                const threshold = if (d.options.s3) |s3| s3.compaction_threshold else return .{ .compacted = false };
+                const s3 = d.options.s3 orelse return .{ .compacted = false };
                 d.checkpoint_mutex.lockUncancelable(d.io);
                 defer d.checkpoint_mutex.unlock(d.io);
-                return try compact_mod.compactIfNeeded(
+                return try compact_mod.compactTieredIfNeeded(
                     d.gpa,
                     l.page_store.blob_store,
                     &l.manifest,
                     &l.reader,
                     &l.page_store,
-                    threshold,
+                    .{
+                        .max_layers = s3.compaction_threshold,
+                        .size_ratio = s3.compaction_size_ratio,
+                        .retention_ns = @intCast(@max(0, s3.pitr_retention.nanoseconds)),
+                    },
                 );
             },
         }

@@ -20,6 +20,8 @@ const page_store = @import("../page_store.zig");
 const PageId = page_store.PageId;
 const PageStore = page_store.PageStore;
 const Relation = page_store.Relation;
+const prefetch_mod = @import("prefetch.zig");
+const ReadAhead = prefetch_mod.ReadAhead;
 const transactions_mod = @import("../transactions.zig");
 const Transactions = transactions_mod.Transactions;
 const Xid = transactions_mod.Xid;
@@ -48,6 +50,7 @@ pub const LayeredPageStore = struct {
     blob_store: BlobStore,
     manifest: *ManifestStore,
     reader: *LayerReader,
+    read_ahead: ReadAhead,
     wal: ?*Wal = null,
     wal_uploader: ?*WalUploader = null,
     wal_upload_mutex: Io.Mutex = .init,
@@ -65,6 +68,17 @@ pub const LayeredPageStore = struct {
         blob_store: BlobStore,
         manifest: *ManifestStore,
         reader: *LayerReader,
+    ) Allocator.Error!LayeredPageStore {
+        return initWithOptions(gpa, io, blob_store, manifest, reader, .{});
+    }
+
+    pub fn initWithOptions(
+        gpa: Allocator,
+        io: Io,
+        blob_store: BlobStore,
+        manifest: *ManifestStore,
+        reader: *LayerReader,
+        prefetch_options: prefetch_mod.Options,
     ) Allocator.Error!LayeredPageStore {
         var snap = try manifest.snapshot(gpa);
         defer snap.deinit(gpa);
@@ -89,18 +103,23 @@ pub const LayeredPageStore = struct {
         const committed_layers = try gpa.dupe(format.LayerEntry, snap.layers);
         errdefer gpa.free(committed_layers);
 
+        var read_ahead = try ReadAhead.init(gpa, io, blob_store, reader, prefetch_options);
+        errdefer read_ahead.deinit();
+
         return .{
             .gpa = gpa,
             .io = io,
             .blob_store = blob_store,
             .manifest = manifest,
             .reader = reader,
+            .read_ahead = read_ahead,
             .relations = relations,
             .committed_layers = committed_layers,
         };
     }
 
     pub fn deinit(l: *LayeredPageStore) void {
+        l.read_ahead.deinit();
         var it = l.relations.valueIterator();
         while (it.next()) |meta| meta.deinit(l.gpa);
         l.relations.deinit(l.gpa);
@@ -128,10 +147,50 @@ pub const LayeredPageStore = struct {
         if (l.wal) |w| w.fail();
     }
 
+    pub fn hasUnflushedMeta(l: *LayeredPageStore) bool {
+        l.mutex.lockUncancelable(l.io);
+        defer l.mutex.unlock(l.io);
+        return l.meta_dirty;
+    }
+
     pub fn refreshCommittedLayers(l: *LayeredPageStore) Allocator.Error!void {
         const layers = try l.manifest.cloneLayers(l.gpa);
         l.mutex.lockUncancelable(l.io);
         defer l.mutex.unlock(l.io);
+        l.gpa.free(l.committed_layers);
+        l.committed_layers = layers;
+    }
+
+    /// Reloads both `relations` and `committed_layers` from `l.manifest` (used by read-only
+    /// replicas or branch refreshes when no uncommitted local writes are staged).
+    pub fn refreshFromManifest(l: *LayeredPageStore) Allocator.Error!void {
+        var snap = try l.manifest.snapshot(l.gpa);
+        defer snap.deinit(l.gpa);
+
+        var new_relations: std.AutoHashMapUnmanaged(Relation, RelationMeta) = .empty;
+        errdefer {
+            var it = new_relations.valueIterator();
+            while (it.next()) |meta| meta.deinit(l.gpa);
+            new_relations.deinit(l.gpa);
+        }
+        for (snap.relations) |rel| {
+            var truncs: std.ArrayList(format.Truncation) = .empty;
+            errdefer truncs.deinit(l.gpa);
+            try truncs.appendSlice(l.gpa, rel.truncations);
+            try new_relations.put(l.gpa, rel.relation, .{
+                .blocks = rel.blocks,
+                .created_seq = rel.created_seq,
+                .truncations = truncs,
+            });
+        }
+        const layers = try l.gpa.dupe(format.LayerEntry, snap.layers);
+
+        l.mutex.lockUncancelable(l.io);
+        defer l.mutex.unlock(l.io);
+        var old_it = l.relations.valueIterator();
+        while (old_it.next()) |meta| meta.deinit(l.gpa);
+        l.relations.deinit(l.gpa);
+        l.relations = new_relations;
         l.gpa.free(l.committed_layers);
         l.committed_layers = layers;
     }
@@ -254,12 +313,14 @@ pub const LayeredPageStore = struct {
         var stack_len: usize = 0;
         var use_heap = false;
 
+        var rel_blocks: u32 = 0;
         {
             l.mutex.lockUncancelable(l.io);
             defer l.mutex.unlock(l.io);
 
             const rel = l.relations.get(id.relation) orelse return error.NotFound;
             if (id.block >= rel.blocks) return error.NotFound;
+            rel_blocks = rel.blocks;
 
             if (l.staged.get(id)) |p| {
                 out_page.* = p;
@@ -289,8 +350,22 @@ pub const LayeredPageStore = struct {
         }
 
         const candidates = if (use_heap) heap_layers.items else stack_layers[0..stack_len];
+        if (candidates.len > 0) {
+            if (l.read_ahead.observeRead(id, rel_blocks)) |win| {
+                var pids_stack: [64]PageId = undefined;
+                const count: usize = @min(win.count, pids_stack.len);
+                for (0..count) |idx| {
+                    pids_stack[idx] = .{
+                        .relation = id.relation,
+                        .block = win.start_block + @as(u32, @intCast(idx)),
+                    };
+                }
+                // Best-effort coalesced prefetch; any real error will surface on `readPage` below.
+                _ = l.read_ahead.prefetchPagesAcrossLayers(candidates, pids_stack[0..count]) catch {};
+            }
+        }
         for (candidates) |layer| {
-            const found = l.reader.readPage(layer, id, out_page) catch |err| return mapPageStoreError(err);
+            const found = l.read_ahead.readPage(layer, id, out_page) catch |err| return mapPageStoreError(err);
             if (found) return;
         }
         @memset(&out_page.bytes, 0);

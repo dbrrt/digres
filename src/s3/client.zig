@@ -25,6 +25,18 @@ const xml = @import("xml.zig");
 const write_id_header = "x-amz-meta-digres-write";
 const WriteId = [32]u8;
 
+pub const ServerSideEncryption = union(enum) {
+    none,
+    /// SSE-S3 (`x-amz-server-side-encryption: AES256`).
+    aes256,
+    /// SSE-KMS (`x-amz-server-side-encryption: aws:kms` and optional KMS key ID / ARN).
+    aws_kms: struct {
+        key_id: ?[]const u8 = null,
+    },
+    /// SSE-C (`AES256` with customer-provided 256-bit key).
+    customer_key: [32]u8,
+};
+
 pub const Options = struct {
     /// How long one attempt may take, apart from the time to move the data.
     attempt_timeout: Io.Duration = .fromSeconds(10),
@@ -37,6 +49,8 @@ pub const Options = struct {
     /// Larger objects are sent in parts of this size. S3 wants at least 5 MiB.
     part_size: usize = 16 << 20,
     parallel_parts: usize = 4,
+    /// Server-side encryption headers sent to S3.
+    sse: ServerSideEncryption = .none,
 };
 
 /// Any number of threads can use it.
@@ -243,7 +257,12 @@ pub const Client = struct {
     pub fn head(c: *Client, key: []const u8) Error!Info {
         var arena: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena.deinit();
-        const response = try c.demand(arena.allocator(), .{ .method = .HEAD, .key = key });
+        const a = arena.allocator();
+        const response = try c.demand(a, .{
+            .method = .HEAD,
+            .key = key,
+            .headers = try c.customerHeaders(a, &.{}),
+        });
         return .{
             .size = std.fmt.parseInt(u64, response.header("content-length") orelse "", 10) catch return error.Unavailable,
             .etag = try etagOf(response.header("etag")),
@@ -258,10 +277,14 @@ pub const Client = struct {
         var arena: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena.deinit();
         const a = arena.allocator();
+        const range_hdr: Header = .{
+            .name = "range",
+            .value = try std.fmt.allocPrint(a, "bytes={d}-{d}", .{ offset, offset + buffer.len - 1 }),
+        };
         const call: Call = .{
             .method = .GET,
             .key = key,
-            .headers = &.{.{ .name = "range", .value = try std.fmt.allocPrint(a, "bytes={d}-{d}", .{ offset, offset + buffer.len - 1 }) }},
+            .headers = try c.customerHeaders(a, &.{range_hdr}),
             .expected_len = buffer.len,
         };
         const answer = try c.perform(a, call);
@@ -276,7 +299,13 @@ pub const Client = struct {
     pub fn get(c: *Client, gpa: Allocator, key: []const u8) Error!BlobStore.Object {
         var arena: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena.deinit();
-        const response = try c.demand(arena.allocator(), .{ .method = .GET, .key = key, .expected_len = c.options.part_size });
+        const a = arena.allocator();
+        const response = try c.demand(a, .{
+            .method = .GET,
+            .key = key,
+            .headers = try c.customerHeaders(a, &.{}),
+            .expected_len = c.options.part_size,
+        });
         return .{ .etag = try etagOf(response.header("etag")), .bytes = try gpa.dupe(u8, response.body) };
     }
 
@@ -331,7 +360,7 @@ pub const Client = struct {
         const call: Call = .{
             .method = .PUT,
             .key = key,
-            .headers = try writeHeaders(a, condition, &id),
+            .headers = try c.writeHeaders(a, condition, &id, true),
             .body = bytes,
         };
         const answer = try c.perform(a, call);
@@ -345,7 +374,29 @@ pub const Client = struct {
         id.* = std.fmt.bytesToHex(bytes, .lower);
     }
 
-    fn writeHeaders(arena: Allocator, condition: Condition, id: ?*const WriteId) Allocator.Error![]const Header {
+    fn appendCustomerKeyHeaders(arena: Allocator, headers: *std.ArrayList(Header), key: *const [32]u8) Allocator.Error!void {
+        const key_b64 = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(32));
+        _ = std.base64.standard.Encoder.encode(key_b64, key);
+
+        var digest: [16]u8 = undefined;
+        std.crypto.hash.Md5.hash(key, &digest, .{});
+        const md5_b64 = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(16));
+        _ = std.base64.standard.Encoder.encode(md5_b64, &digest);
+
+        try headers.append(arena, .{ .name = "x-amz-server-side-encryption-customer-algorithm", .value = "AES256" });
+        try headers.append(arena, .{ .name = "x-amz-server-side-encryption-customer-key", .value = key_b64 });
+        try headers.append(arena, .{ .name = "x-amz-server-side-encryption-customer-key-md5", .value = md5_b64 });
+    }
+
+    fn customerHeaders(c: *const Client, arena: Allocator, extra: []const Header) Allocator.Error![]const Header {
+        if (c.options.sse != .customer_key) return extra;
+        var headers: std.ArrayList(Header) = .empty;
+        try headers.appendSlice(arena, extra);
+        try appendCustomerKeyHeaders(arena, &headers, &c.options.sse.customer_key);
+        return headers.items;
+    }
+
+    fn writeHeaders(c: *const Client, arena: Allocator, condition: Condition, id: ?*const WriteId, include_sse: bool) Allocator.Error![]const Header {
         var headers: std.ArrayList(Header) = .empty;
         if (id) |text| try headers.append(arena, .{ .name = write_id_header, .value = text });
         switch (condition) {
@@ -355,6 +406,30 @@ pub const Client = struct {
                 .name = "if-match",
                 .value = try std.fmt.allocPrint(arena, "\"{s}\"", .{etag.slice()}),
             }),
+        }
+        if (include_sse) {
+            switch (c.options.sse) {
+                .none => {},
+                .aes256 => try headers.append(arena, .{
+                    .name = "x-amz-server-side-encryption",
+                    .value = "AES256",
+                }),
+                .aws_kms => |kms| {
+                    try headers.append(arena, .{
+                        .name = "x-amz-server-side-encryption",
+                        .value = "aws:kms",
+                    });
+                    if (kms.key_id) |kid| {
+                        if (kid.len > 0) {
+                            try headers.append(arena, .{
+                                .name = "x-amz-server-side-encryption-aws-kms-key-id",
+                                .value = kid,
+                            });
+                        }
+                    }
+                },
+                .customer_key => |*key| try appendCustomerKeyHeaders(arena, &headers, key),
+            }
         }
         return headers.items;
     }
@@ -367,7 +442,11 @@ pub const Client = struct {
         if (!answer.is_repeated) return err;
 
         // An earlier attempt may be what made this one fail.
-        const found = try c.perform(arena, .{ .method = .HEAD, .key = call.key });
+        const found = try c.perform(arena, .{
+            .method = .HEAD,
+            .key = call.key,
+            .headers = try c.customerHeaders(arena, &.{}),
+        });
         if (found.isOk()) if (found.response.header(write_id_header)) |found_id| {
             if (std.mem.eql(u8, found_id, id)) return etagOf(found.response.header("etag"));
         };
@@ -450,11 +529,13 @@ pub const Client = struct {
         fn send(u: *Upload, part: usize) Error!Etag {
             var arena: std.heap.ArenaAllocator = .init(u.client.gpa);
             defer arena.deinit();
+            const a = arena.allocator();
             const start = part * u.part_size;
-            const response = try u.client.demand(arena.allocator(), .{
+            const response = try u.client.demand(a, .{
                 .method = .PUT,
                 .key = u.key,
-                .query = try std.fmt.allocPrint(arena.allocator(), "partNumber={d}&uploadId={s}", .{ part + 1, u.id }),
+                .query = try std.fmt.allocPrint(a, "partNumber={d}&uploadId={s}", .{ part + 1, u.id }),
+                .headers = try u.client.customerHeaders(a, &.{}),
                 .body = u.bytes[start..@min(start + u.part_size, u.bytes.len)],
             });
             return etagOf(response.header("etag"));
@@ -467,7 +548,7 @@ pub const Client = struct {
             .method = .POST,
             .key = key,
             .query = "uploads",
-            .headers = try writeHeaders(arena, .none, id),
+            .headers = try c.writeHeaders(arena, .none, id, true),
         });
         const part_size = @max(c.options.part_size, std.math.divCeil(usize, bytes.len, max_parts) catch unreachable);
         var upload: Upload = .{
@@ -499,7 +580,7 @@ pub const Client = struct {
             .method = .POST,
             .key = key,
             .query = try std.fmt.allocPrint(arena, "uploadId={s}", .{upload.id}),
-            .headers = try writeHeaders(arena, condition, null),
+            .headers = try c.writeHeaders(arena, condition, null, false),
             .body = body.items,
         };
         const answer = try c.perform(arena, call);

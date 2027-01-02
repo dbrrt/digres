@@ -55,6 +55,11 @@ pub const RemoteSync = struct {
     syncFn: *const fn (*anyopaque, lsn: Lsn) Error!void,
 };
 
+pub const Backpressure = struct {
+    ptr: *anyopaque,
+    acquireFn: *const fn (*anyopaque, current_lsn: Lsn, record_len: usize) Error!void,
+};
+
 const header_len = 10;
 /// Enough for the image of a page and more. Longer lengths are damage.
 pub const max_record_len = 32 * 1024;
@@ -217,6 +222,7 @@ pub const Wal = struct {
     is_flushing: bool = false,
     flush_count: std.atomic.Value(u64) = .init(0),
     remote_sync: ?RemoteSync = null,
+    backpressure: ?Backpressure = null,
     local_sync: bool = true,
 
     /// Starts the log of a new database.
@@ -339,6 +345,10 @@ pub const Wal = struct {
         header[9] = kind;
         var crc = beginChecksum(w.system_id, &header);
         for (parts) |part| crc.update(part);
+
+        if (mode != .starts_checkpoint) {
+            if (w.backpressure) |bp| try bp.acquireFn(bp.ptr, w.end(), len);
+        }
 
         w.insert_mutex.lockUncancelable(w.io);
         while (w.inserted + len - w.written.load(.acquire) > w.buffer.len) {

@@ -10,6 +10,7 @@ const encoding = @import("../encoding.zig");
 const files_mod = @import("../files.zig");
 const Files = files_mod.Files;
 const format = @import("format.zig");
+const StorageMetrics = @import("metrics.zig").StorageMetrics;
 const page_mod = @import("../page.zig");
 const Page = page_mod.Page;
 const page_size = page_mod.size;
@@ -50,6 +51,13 @@ pub const DiskCache = struct {
     index_bytes_used: u64 = 0,
     index_files: std.AutoHashMapUnmanaged(LayerKey, u64) = .empty,
     index_order: std.ArrayList(LayerKey) = .empty,
+    metrics: ?*StorageMetrics = null,
+
+    pub fn attachMetrics(c: *DiskCache, metrics: ?*StorageMetrics) void {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        c.metrics = metrics;
+    }
 
     pub fn init(gpa: Allocator, io: Io, files: Files, max_bytes: u64) files_mod.Error!DiskCache {
         const max_slots: usize = @intCast(max_bytes / slot_stride);
@@ -148,32 +156,46 @@ pub const DiskCache = struct {
     ) bool {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        if (c.slots.len == 0) return false;
+        if (c.slots.len == 0) {
+            if (c.metrics) |m| m.recordCachePageMiss();
+            return false;
+        }
 
         const key: PageKey = .{ .epoch = epoch, .seq = seq, .slot = layer_slot };
-        const cache_slot = c.page_map.get(key) orelse return false;
-        const file = c.file orelse return false;
+        const cache_slot = c.page_map.get(key) orelse {
+            if (c.metrics) |m| m.recordCachePageMiss();
+            return false;
+        };
+        const file = c.file orelse {
+            if (c.metrics) |m| m.recordCachePageMiss();
+            return false;
+        };
 
         var buf: [slot_stride]u8 = undefined;
         const offset = @as(u64, cache_slot) * slot_stride;
         const n = file.read(&buf, offset) catch {
             c.evictSlotLocked(cache_slot);
+            if (c.metrics) |m| m.recordCachePageMiss();
             return false;
         };
         if (n != slot_stride) {
             c.evictSlotLocked(cache_slot);
+            if (c.metrics) |m| m.recordCachePageMiss();
             return false;
         }
         const parsed = decodeSlot(&buf) orelse {
             c.evictSlotLocked(cache_slot);
+            if (c.metrics) |m| m.recordCachePageMiss();
             return false;
         };
         if (!std.meta.eql(parsed.key, key) or parsed.page_crc != expected_crc) {
             c.evictSlotLocked(cache_slot);
+            if (c.metrics) |m| m.recordCachePageMiss();
             return false;
         }
         @memcpy(&out_page.bytes, buf[slot_header_len..][0..page_size]);
         c.slots[cache_slot].used = true;
+        if (c.metrics) |m| m.recordCachePageHit();
         return true;
     }
 
@@ -214,19 +236,28 @@ pub const DiskCache = struct {
     ) ?[]format.LayerIndexEntry {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        if (c.max_bytes == 0) return null;
+        if (c.max_bytes == 0) {
+            if (c.metrics) |m| m.recordCacheIndexMiss();
+            return null;
+        }
 
         var path_buf: [64]u8 = undefined;
         const path = indexPath(&path_buf, .{ .epoch = epoch, .seq = seq });
-        const bytes = c.files.readAlloc(gpa, path) catch return null;
+        const bytes = c.files.readAlloc(gpa, path) catch {
+            if (c.metrics) |m| m.recordCacheIndexMiss();
+            return null;
+        };
         defer gpa.free(bytes);
-        return format.decodeLayerIndex(gpa, bytes, expected_count) catch {
+        const decoded = format.decodeLayerIndex(gpa, bytes, expected_count) catch {
             c.files.delete(path) catch {};
             if (c.index_files.fetchRemove(.{ .epoch = epoch, .seq = seq })) |removed| {
                 c.index_bytes_used -|= removed.value;
             }
+            if (c.metrics) |m| m.recordCacheIndexMiss();
             return null;
         };
+        if (c.metrics) |m| m.recordCacheIndexHit();
+        return decoded;
     }
 
     /// Stores encoded layer index bytes within the cache budget.
@@ -283,6 +314,7 @@ pub const DiskCache = struct {
     fn evictSlotLocked(c: *DiskCache, cache_slot: u32) void {
         if (c.slots[cache_slot].key) |old_key| {
             _ = c.page_map.remove(old_key);
+            if (c.metrics) |m| m.recordCacheEviction();
         }
         c.slots[cache_slot] = .{};
     }

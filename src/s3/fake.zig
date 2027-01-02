@@ -41,6 +41,8 @@ pub const FakeS3 = struct {
     min_part_size: usize = 1,
     /// Refuses this part of every upload.
     broken_part: ?u32 = null,
+    /// When true, rejects writes that do not specify server-side encryption (simulating a bucket policy).
+    require_sse: bool = false,
     credentials: signing.Credentials = .{ .access_key = "key", .secret_key = "secret" },
     objects: std.StringArrayHashMapUnmanaged(Object) = .empty,
     uploads: std.AutoArrayHashMapUnmanaged(u64, Upload) = .empty,
@@ -51,8 +53,24 @@ pub const FakeS3 = struct {
     pub const bucket = "test-bucket";
     pub const host = "s3.test";
 
-    const Object = struct { bytes: []const u8, etag: []const u8, write_id: []const u8 };
-    const Upload = struct { key: []const u8, write_id: []const u8, parts: std.AutoArrayHashMapUnmanaged(u32, []const u8) = .empty };
+    pub const SseMeta = struct {
+        algorithm: []const u8 = "",
+        kms_key_id: []const u8 = "",
+        customer_key_md5: []const u8 = "",
+    };
+
+    pub const Object = struct {
+        bytes: []const u8,
+        etag: []const u8,
+        write_id: []const u8,
+        sse: SseMeta = .{},
+    };
+    const Upload = struct {
+        key: []const u8,
+        write_id: []const u8,
+        sse: SseMeta = .{},
+        parts: std.AutoArrayHashMapUnmanaged(u32, []const u8) = .empty,
+    };
     const Late = struct { arena: std.heap.ArenaAllocator, request: Request };
 
     pub fn init(gpa: Allocator, io: Io, seed: u64) FakeS3 {
@@ -71,16 +89,33 @@ pub const FakeS3 = struct {
         s.late.deinit(s.gpa);
     }
 
+    fn freeSseMeta(s: *FakeS3, meta: SseMeta) void {
+        if (meta.algorithm.len > 0) s.gpa.free(meta.algorithm);
+        if (meta.kms_key_id.len > 0) s.gpa.free(meta.kms_key_id);
+        if (meta.customer_key_md5.len > 0) s.gpa.free(meta.customer_key_md5);
+    }
+
+    fn dupeSseMeta(s: *FakeS3, meta: SseMeta) Allocator.Error!SseMeta {
+        const alg = if (meta.algorithm.len > 0) try s.gpa.dupe(u8, meta.algorithm) else "";
+        errdefer if (alg.len > 0) s.gpa.free(alg);
+        const kms = if (meta.kms_key_id.len > 0) try s.gpa.dupe(u8, meta.kms_key_id) else "";
+        errdefer if (kms.len > 0) s.gpa.free(kms);
+        const md5 = if (meta.customer_key_md5.len > 0) try s.gpa.dupe(u8, meta.customer_key_md5) else "";
+        return .{ .algorithm = alg, .kms_key_id = kms, .customer_key_md5 = md5 };
+    }
+
     fn freeObject(s: *FakeS3, object: Object) void {
         s.gpa.free(object.bytes);
         s.gpa.free(object.etag);
         s.gpa.free(object.write_id);
+        s.freeSseMeta(object.sse);
     }
 
     fn removeUpload(s: *FakeS3, id: u64) void {
         var upload = s.uploads.fetchSwapRemove(id).?.value;
         s.gpa.free(upload.key);
         s.gpa.free(upload.write_id);
+        s.freeSseMeta(upload.sse);
         for (upload.parts.values()) |part| s.gpa.free(part);
         upload.parts.deinit(s.gpa);
     }
@@ -187,10 +222,17 @@ pub const FakeS3 = struct {
             .GET, .HEAD => return s.get(arena, key, request),
             .PUT => {
                 if (s.refuses(key, request)) |refusal| return fail(arena, refusal[0], refusal[1]);
+                const sse_meta = s.parseWriteSse(request) catch |err| switch (err) {
+                    error.AccessDenied => return fail(arena, 403, "AccessDenied"),
+                    error.InvalidSse => return fail(arena, 400, "InvalidArgument"),
+                };
                 var digest: [16]u8 = undefined;
                 std.crypto.hash.Md5.hash(request.body, &digest, .{});
-                const etag = try s.putObject(arena, key, request.body, &std.fmt.bytesToHex(digest, .lower), header(request, "x-amz-meta-digres-write") orelse "");
-                return .{ .status = 200, .headers = try headersOf(arena, &.{.{ .name = "ETag", .value = etag }}) };
+                const etag = try s.putObject(arena, key, request.body, &std.fmt.bytesToHex(digest, .lower), header(request, "x-amz-meta-digres-write") orelse "", sse_meta);
+                var resp_headers: std.ArrayList(Header) = .empty;
+                try resp_headers.append(arena, .{ .name = "ETag", .value = etag });
+                try appendSseResponseHeaders(arena, &resp_headers, sse_meta);
+                return .{ .status = 200, .headers = resp_headers.items };
             },
             .DELETE => {
                 s.deleteObject(key);
@@ -235,12 +277,85 @@ pub const FakeS3 = struct {
         return null;
     }
 
+    fn parseCustomerKeyMd5(request: Request) error{InvalidSse}!?[]const u8 {
+        const alg = header(request, "x-amz-server-side-encryption-customer-algorithm");
+        const key_b64 = header(request, "x-amz-server-side-encryption-customer-key");
+        const md5_b64 = header(request, "x-amz-server-side-encryption-customer-key-md5");
+        if (alg == null and key_b64 == null and md5_b64 == null) return null;
+        if (alg == null or key_b64 == null or md5_b64 == null) return error.InvalidSse;
+        if (!std.mem.eql(u8, alg.?, "AES256")) return error.InvalidSse;
+
+        var raw_key: [32]u8 = undefined;
+        if ((std.base64.standard.Decoder.calcSizeForSlice(key_b64.?) catch return error.InvalidSse) != 32) return error.InvalidSse;
+        std.base64.standard.Decoder.decode(&raw_key, key_b64.?) catch return error.InvalidSse;
+
+        var digest: [16]u8 = undefined;
+        std.crypto.hash.Md5.hash(&raw_key, &digest, .{});
+        var expected_md5_b64: [24]u8 = undefined;
+        const expected = std.base64.standard.Encoder.encode(&expected_md5_b64, &digest);
+        if (!std.mem.eql(u8, md5_b64.?, expected)) return error.InvalidSse;
+        return md5_b64.?;
+    }
+
+    fn parseWriteSse(s: *const FakeS3, request: Request) error{ AccessDenied, InvalidSse }!SseMeta {
+        const sse_hdr = header(request, "x-amz-server-side-encryption");
+        const kms_hdr = header(request, "x-amz-server-side-encryption-aws-kms-key-id");
+        const cust_md5 = try parseCustomerKeyMd5(request);
+
+        if (cust_md5) |md5| {
+            if (sse_hdr != null or kms_hdr != null) return error.InvalidSse;
+            return .{ .algorithm = "SSE-C", .customer_key_md5 = md5 };
+        }
+        if (sse_hdr) |alg| {
+            if (std.mem.eql(u8, alg, "AES256")) {
+                if (kms_hdr != null) return error.InvalidSse;
+                return .{ .algorithm = "AES256" };
+            }
+            if (std.mem.eql(u8, alg, "aws:kms")) {
+                return .{ .algorithm = "aws:kms", .kms_key_id = kms_hdr orelse "default-kms-key" };
+            }
+            return error.InvalidSse;
+        }
+        if (kms_hdr != null) return error.InvalidSse;
+        if (s.require_sse) return error.AccessDenied;
+        return .{};
+    }
+
+    fn appendSseResponseHeaders(arena: Allocator, headers: *std.ArrayList(Header), sse: SseMeta) Allocator.Error!void {
+        if (std.mem.eql(u8, sse.algorithm, "AES256")) {
+            try headers.append(arena, .{ .name = "x-amz-server-side-encryption", .value = "AES256" });
+        } else if (std.mem.eql(u8, sse.algorithm, "aws:kms")) {
+            try headers.append(arena, .{ .name = "x-amz-server-side-encryption", .value = "aws:kms" });
+            if (sse.kms_key_id.len > 0) {
+                try headers.append(arena, .{
+                    .name = "x-amz-server-side-encryption-aws-kms-key-id",
+                    .value = try arena.dupe(u8, sse.kms_key_id),
+                });
+            }
+        } else if (std.mem.eql(u8, sse.algorithm, "SSE-C")) {
+            try headers.append(arena, .{ .name = "x-amz-server-side-encryption-customer-algorithm", .value = "AES256" });
+            try headers.append(arena, .{
+                .name = "x-amz-server-side-encryption-customer-key-MD5",
+                .value = try arena.dupe(u8, sse.customer_key_md5),
+            });
+        }
+    }
+
     /// Returns the etag in quotes.
-    fn putObject(s: *FakeS3, arena: Allocator, key: []const u8, bytes: []const u8, etag: []const u8, write_id: []const u8) Allocator.Error![]const u8 {
+    fn putObject(s: *FakeS3, arena: Allocator, key: []const u8, bytes: []const u8, etag: []const u8, write_id: []const u8, sse: SseMeta) Allocator.Error![]const u8 {
+        const sse_copy = try s.dupeSseMeta(sse);
+        errdefer s.freeSseMeta(sse_copy);
+        const bytes_copy = try s.gpa.dupe(u8, bytes);
+        errdefer s.gpa.free(bytes_copy);
+        const etag_copy = try s.gpa.dupe(u8, etag);
+        errdefer s.gpa.free(etag_copy);
+        const wid_copy = try s.gpa.dupe(u8, write_id);
+        errdefer s.gpa.free(wid_copy);
         const copy: Object = .{
-            .bytes = try s.gpa.dupe(u8, bytes),
-            .etag = try s.gpa.dupe(u8, etag),
-            .write_id = try s.gpa.dupe(u8, write_id),
+            .bytes = bytes_copy,
+            .etag = etag_copy,
+            .write_id = wid_copy,
+            .sse = sse_copy,
         };
         const entry = try s.objects.getOrPut(s.gpa, key);
         if (entry.found_existing) s.freeObject(entry.value_ptr.*) else entry.key_ptr.* = try s.gpa.dupe(u8, key);
@@ -256,6 +371,17 @@ pub const FakeS3 = struct {
 
     fn get(s: *FakeS3, arena: Allocator, key: []const u8, request: Request) Allocator.Error!Response {
         const object = s.objects.get(key) orelse return if (request.method == .HEAD) .{ .status = 404 } else fail(arena, 404, "NoSuchKey");
+        const cust_md5 = parseCustomerKeyMd5(request) catch {
+            return if (request.method == .HEAD) .{ .status = 400 } else fail(arena, 400, "InvalidArgument");
+        };
+        if (object.sse.customer_key_md5.len > 0) {
+            const provided = cust_md5 orelse return if (request.method == .HEAD) .{ .status = 400 } else fail(arena, 400, "InvalidRequest");
+            if (!std.mem.eql(u8, provided, object.sse.customer_key_md5)) {
+                return if (request.method == .HEAD) .{ .status = 403 } else fail(arena, 403, "AccessDenied");
+            }
+        } else if (cust_md5 != null) {
+            return if (request.method == .HEAD) .{ .status = 400 } else fail(arena, 400, "InvalidRequest");
+        }
         var bytes = object.bytes;
         var status: u16 = 200;
         if (header(request, "range")) |range| {
@@ -266,13 +392,14 @@ pub const FakeS3 = struct {
             bytes = bytes[first..@min(last + 1, bytes.len)];
             status = 206;
         }
+        var resp_headers: std.ArrayList(Header) = .empty;
+        try resp_headers.append(arena, .{ .name = "ETag", .value = try std.fmt.allocPrint(arena, "\"{s}\"", .{object.etag}) });
+        try resp_headers.append(arena, .{ .name = "Content-Length", .value = try std.fmt.allocPrint(arena, "{d}", .{bytes.len}) });
+        try resp_headers.append(arena, .{ .name = "x-amz-meta-digres-write", .value = try arena.dupe(u8, object.write_id) });
+        try appendSseResponseHeaders(arena, &resp_headers, object.sse);
         return .{
             .status = status,
-            .headers = try headersOf(arena, &.{
-                .{ .name = "ETag", .value = try std.fmt.allocPrint(arena, "\"{s}\"", .{object.etag}) },
-                .{ .name = "Content-Length", .value = try std.fmt.allocPrint(arena, "{d}", .{bytes.len}) },
-                .{ .name = "x-amz-meta-digres-write", .value = try arena.dupe(u8, object.write_id) },
-            }),
+            .headers = resp_headers.items,
             .body = if (request.method == .HEAD) &.{} else try arena.dupe(u8, bytes),
         };
     }
@@ -320,14 +447,32 @@ pub const FakeS3 = struct {
     }
 
     fn startUpload(s: *FakeS3, arena: Allocator, key: []const u8, request: Request) Allocator.Error!Response {
+        const sse_meta = s.parseWriteSse(request) catch |err| switch (err) {
+            error.AccessDenied => return fail(arena, 403, "AccessDenied"),
+            error.InvalidSse => return fail(arena, 400, "InvalidArgument"),
+        };
+        const sse_copy = try s.dupeSseMeta(sse_meta);
+        errdefer s.freeSseMeta(sse_copy);
+        const key_copy = try s.gpa.dupe(u8, key);
+        errdefer s.gpa.free(key_copy);
+        const wid_copy = try s.gpa.dupe(u8, header(request, "x-amz-meta-digres-write") orelse "");
+        errdefer s.gpa.free(wid_copy);
+
         const id = s.next_upload;
         s.next_upload += 1;
         try s.uploads.put(s.gpa, id, .{
-            .key = try s.gpa.dupe(u8, key),
-            .write_id = try s.gpa.dupe(u8, header(request, "x-amz-meta-digres-write") orelse ""),
+            .key = key_copy,
+            .write_id = wid_copy,
+            .sse = sse_copy,
         });
+        var resp_headers: std.ArrayList(Header) = .empty;
+        try appendSseResponseHeaders(arena, &resp_headers, sse_meta);
         // Real ids have characters that must be encoded.
-        return .{ .status = 200, .body = try std.fmt.allocPrint(arena, "<R><UploadId>{d}+/=</UploadId></R>", .{id}) };
+        return .{
+            .status = 200,
+            .headers = resp_headers.items,
+            .body = try std.fmt.allocPrint(arena, "<R><UploadId>{d}+/=</UploadId></R>", .{id}),
+        };
     }
 
     fn changeUpload(s: *FakeS3, arena: Allocator, key: []const u8, id_text: []const u8, request: Request) Allocator.Error!Response {
@@ -336,6 +481,14 @@ pub const FakeS3 = struct {
         if (!std.mem.eql(u8, upload.key, key)) return fail(arena, 404, "NoSuchUpload");
         switch (request.method) {
             .PUT => {
+                if (header(request, "x-amz-server-side-encryption") != null) return fail(arena, 400, "InvalidArgument");
+                const cust_md5 = parseCustomerKeyMd5(request) catch return fail(arena, 400, "InvalidArgument");
+                if (upload.sse.customer_key_md5.len > 0) {
+                    const provided = cust_md5 orelse return fail(arena, 400, "InvalidRequest");
+                    if (!std.mem.eql(u8, provided, upload.sse.customer_key_md5)) return fail(arena, 403, "AccessDenied");
+                } else if (cust_md5 != null) {
+                    return fail(arena, 400, "InvalidRequest");
+                }
                 const number = std.fmt.parseInt(u32, try parameter(arena, request, "partNumber") orelse "", 10) catch 0;
                 if (number == s.broken_part) return fail(arena, 403, "AccessDenied");
                 if (number == 0 or number > 10_000) return fail(arena, 400, "InvalidArgument");
@@ -366,9 +519,15 @@ pub const FakeS3 = struct {
                 var digest: [16]u8 = undefined;
                 md5.final(&digest);
                 const etag = try std.fmt.allocPrint(arena, "{s}-{d}", .{ &std.fmt.bytesToHex(digest, .lower), count });
-                _ = try s.putObject(arena, key, bytes.items, etag, upload.write_id);
+                _ = try s.putObject(arena, key, bytes.items, etag, upload.write_id, upload.sse);
+                var resp_headers: std.ArrayList(Header) = .empty;
+                try appendSseResponseHeaders(arena, &resp_headers, upload.sse);
                 s.removeUpload(id);
-                return .{ .status = 200, .body = try std.fmt.allocPrint(arena, "<R><ETag>&quot;{s}&quot;</ETag></R>", .{etag}) };
+                return .{
+                    .status = 200,
+                    .headers = resp_headers.items,
+                    .body = try std.fmt.allocPrint(arena, "<R><ETag>&quot;{s}&quot;</ETag></R>", .{etag}),
+                };
             },
             else => return fail(arena, 405, "MethodNotAllowed"),
         }

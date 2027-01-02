@@ -24,6 +24,64 @@ pub const Error = error{
 pub const format_version: u32 = 1;
 
 pub const manifest_key = "manifest";
+pub const epochs_key = "epochs";
+pub const max_branch_name_len = 63;
+
+pub fn isValidBranchName(name: []const u8) bool {
+    if (name.len == 0 or name.len > max_branch_name_len) return false;
+    if (std.mem.eql(u8, name, "main")) return false;
+    for (name) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return false;
+    }
+    return true;
+}
+
+pub fn branchManifestKey(buffer: *[128]u8, branch: ?[]const u8) []const u8 {
+    const b = branch orelse return manifest_key;
+    std.debug.assert(isValidBranchName(b));
+    return std.fmt.bufPrint(buffer, "branches/{s}/manifest", .{b}) catch unreachable;
+}
+
+pub fn parseBranchManifestKey(key: []const u8) ?[]const u8 {
+    const rest = std.mem.cutPrefix(u8, key, "branches/") orelse return null;
+    const branch = std.mem.cutSuffix(u8, rest, "/manifest") orelse return null;
+    if (!isValidBranchName(branch)) return null;
+    return branch;
+}
+
+pub fn historyPrefix(buffer: *[128]u8, branch: ?[]const u8) []const u8 {
+    const b = branch orelse return "history/";
+    std.debug.assert(isValidBranchName(b));
+    return std.fmt.bufPrint(buffer, "branches/{s}/history/", .{b}) catch unreachable;
+}
+
+pub fn historyKey(buffer: *[192]u8, branch: ?[]const u8, epoch: u64, generation: u64) []const u8 {
+    if (branch) |b| {
+        std.debug.assert(isValidBranchName(b));
+        return std.fmt.bufPrint(buffer, "branches/{s}/history/{x:0>16}-{x:0>16}", .{ b, epoch, generation }) catch unreachable;
+    }
+    return std.fmt.bufPrint(buffer, "history/{x:0>16}-{x:0>16}", .{ epoch, generation }) catch unreachable;
+}
+
+pub fn parseHistoryKey(key: []const u8) ?struct { branch: ?[]const u8, epoch: u64, generation: u64 } {
+    var branch: ?[]const u8 = null;
+    var tail: []const u8 = undefined;
+    if (std.mem.cutPrefix(u8, key, "history/")) |rest| {
+        tail = rest;
+    } else if (std.mem.cutPrefix(u8, key, "branches/")) |rest| {
+        const sep = std.mem.indexOf(u8, rest, "/history/") orelse return null;
+        const b = rest[0..sep];
+        if (!isValidBranchName(b)) return null;
+        branch = b;
+        tail = rest[sep + "/history/".len ..];
+    } else {
+        return null;
+    }
+    if (tail.len != 16 + 1 + 16 or tail[16] != '-') return null;
+    const epoch = std.fmt.parseInt(u64, tail[0..16], 16) catch return null;
+    const generation = std.fmt.parseInt(u64, tail[17..33], 16) catch return null;
+    return .{ .branch = branch, .epoch = epoch, .generation = generation };
+}
 
 pub fn layerKey(buffer: *[48]u8, epoch: u64, seq: u64) []const u8 {
     return std.fmt.bufPrint(buffer, "layers/{x:0>16}-{x:0>16}", .{ epoch, seq }) catch unreachable;
@@ -124,6 +182,15 @@ pub const Manifest = struct {
         gpa.free(m.wal_objects);
         gpa.free(m.xact_objects);
         m.* = undefined;
+    }
+
+    pub fn clone(m: Manifest, gpa: Allocator) Allocator.Error!Manifest {
+        const encoded = try m.encode(gpa);
+        defer gpa.free(encoded);
+        return decode(gpa, encoded) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Corrupt, error.UnsupportedVersion => unreachable,
+        };
     }
 
     pub fn encode(m: Manifest, gpa: Allocator) Allocator.Error![]u8 {
@@ -563,6 +630,90 @@ pub const XactObject = struct {
 };
 
 // -----------------------------------------------------------------------------
+// Bucket-wide epoch counter & PITR history snapshots
+// -----------------------------------------------------------------------------
+
+pub const EpochCounter = struct {
+    system_id: u64,
+    max_epoch: u64,
+
+    pub const len = 32;
+    const magic = "DGRSEPC\x01";
+
+    pub fn encode(c: EpochCounter, buf: *[len]u8) void {
+        var e: encoding.Encoder = .{ .buffer = buf };
+        e.raw(magic);
+        e.int(u32, format_version);
+        e.int(u64, c.system_id);
+        e.int(u64, c.max_epoch);
+        e.int(u32, encoding.crc32c(e.written()));
+        std.debug.assert(e.len == len);
+    }
+
+    pub fn decode(bytes: []const u8) Error!EpochCounter {
+        if (bytes.len != len or !std.mem.startsWith(u8, bytes, magic)) return error.Corrupt;
+        const version = std.mem.readInt(u32, bytes[magic.len..][0..4], .little);
+        if (version != format_version) return error.UnsupportedVersion;
+        if (encoding.crc32c(bytes[0 .. len - 4]) != std.mem.readInt(u32, bytes[len - 4 ..][0..4], .little)) {
+            return error.Corrupt;
+        }
+        var d: encoding.Decoder = .{ .buffer = bytes[0 .. len - 4], .pos = magic.len + 4 };
+        return .{
+            .system_id = d.int(u64) catch return error.Corrupt,
+            .max_epoch = d.int(u64) catch return error.Corrupt,
+        };
+    }
+};
+
+pub const HistorySnapshot = struct {
+    timestamp_ns: i64,
+    manifest: Manifest,
+
+    pub const header_len = 24;
+    const magic = "DGRSHST\x01";
+
+    pub fn deinit(h: *HistorySnapshot, gpa: Allocator) void {
+        h.manifest.deinit(gpa);
+        h.* = undefined;
+    }
+
+    pub fn encode(h: HistorySnapshot, gpa: Allocator) Allocator.Error![]u8 {
+        const manifest_bytes = try h.manifest.encode(gpa);
+        defer gpa.free(manifest_bytes);
+
+        const buf = try gpa.alloc(u8, header_len + manifest_bytes.len + 4);
+        var e: encoding.Encoder = .{ .buffer = buf };
+        e.raw(magic);
+        e.int(u32, format_version);
+        e.int(i64, h.timestamp_ns);
+        e.int(u32, @intCast(manifest_bytes.len));
+        std.debug.assert(e.len == header_len);
+        e.raw(manifest_bytes);
+        e.int(u32, encoding.crc32c(e.written()));
+        return buf;
+    }
+
+    pub fn decode(gpa: Allocator, bytes: []const u8) Error!HistorySnapshot {
+        if (bytes.len < header_len + 4 or !std.mem.startsWith(u8, bytes, magic)) return error.Corrupt;
+        const version = std.mem.readInt(u32, bytes[magic.len..][0..4], .little);
+        if (version != format_version) return error.UnsupportedVersion;
+        const payload = bytes[0 .. bytes.len - 4];
+        const expected_crc = std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little);
+        if (encoding.crc32c(payload) != expected_crc) return error.Corrupt;
+
+        var d: encoding.Decoder = .{ .buffer = payload, .pos = magic.len + 4 };
+        const timestamp_ns = d.int(i64) catch return error.Corrupt;
+        const manifest_len = d.int(u32) catch return error.Corrupt;
+        if (d.remaining() != manifest_len) return error.Corrupt;
+        const manifest_slice = d.raw(manifest_len) catch return error.Corrupt;
+        return .{
+            .timestamp_ns = timestamp_ns,
+            .manifest = try Manifest.decode(gpa, manifest_slice),
+        };
+    }
+};
+
+// -----------------------------------------------------------------------------
 // Tests (including golden files)
 // -----------------------------------------------------------------------------
 
@@ -756,4 +907,66 @@ test "wal and xact objects match golden files and reject damage" {
     try testing.expectEqual(xact_obj.system_id, decoded_xact.system_id);
     try testing.expectEqual(xact_obj.index, decoded_xact.index);
     try testing.expectEqualStrings(xact_obj.data, decoded_xact.data);
+}
+
+test "branch keys, history snapshots, and epoch counter round-trip and reject damage" {
+    try testing.expect(isValidBranchName("dev"));
+    try testing.expect(isValidBranchName("feature-42_test"));
+    try testing.expect(!isValidBranchName(""));
+    try testing.expect(!isValidBranchName("main"));
+    try testing.expect(!isValidBranchName("bad/name"));
+
+    var m_buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("manifest", branchManifestKey(&m_buf, null));
+    try testing.expectEqualStrings("branches/dev/manifest", branchManifestKey(&m_buf, "dev"));
+    try testing.expectEqualStrings("dev", parseBranchManifestKey("branches/dev/manifest").?);
+    try testing.expectEqual(null, parseBranchManifestKey("manifest"));
+    try testing.expectEqual(null, parseBranchManifestKey("branches/main/manifest"));
+
+    var h_buf: [192]u8 = undefined;
+    const hk_main = historyKey(&h_buf, null, 2, 7);
+    try testing.expectEqualStrings("history/0000000000000002-0000000000000007", hk_main);
+    const p_main = parseHistoryKey(hk_main).?;
+    try testing.expectEqual(null, p_main.branch);
+    try testing.expectEqual(2, p_main.epoch);
+    try testing.expectEqual(7, p_main.generation);
+
+    const hk_br = historyKey(&h_buf, "dev", 4, 9);
+    try testing.expectEqualStrings("branches/dev/history/0000000000000004-0000000000000009", hk_br);
+    const p_br = parseHistoryKey(hk_br).?;
+    try testing.expectEqualStrings("dev", p_br.branch.?);
+    try testing.expectEqual(4, p_br.epoch);
+    try testing.expectEqual(9, p_br.generation);
+
+    const ec: EpochCounter = .{ .system_id = 0x9988776655443322, .max_epoch = 12 };
+    var ec_buf: [EpochCounter.len]u8 = undefined;
+    ec.encode(&ec_buf);
+    try testing.expectEqual(ec, try EpochCounter.decode(&ec_buf));
+    ec_buf[15] ^= 0x1;
+    try testing.expectError(error.Corrupt, EpochCounter.decode(&ec_buf));
+
+    const snap: HistorySnapshot = .{
+        .timestamp_ns = 1_700_000_000_123_456_789,
+        .manifest = sampleManifest(),
+    };
+    const encoded_snap = try snap.encode(testing.allocator);
+    defer testing.allocator.free(encoded_snap);
+
+    var decoded_snap = try HistorySnapshot.decode(testing.allocator, encoded_snap);
+    defer decoded_snap.deinit(testing.allocator);
+    try testing.expectEqual(snap.timestamp_ns, decoded_snap.timestamp_ns);
+    try testing.expectEqual(snap.manifest.system_id, decoded_snap.manifest.system_id);
+    try testing.expectEqual(snap.manifest.generation, decoded_snap.manifest.generation);
+
+    const damaged = try testing.allocator.dupe(u8, encoded_snap);
+    defer testing.allocator.free(damaged);
+    for (0..encoded_snap.len) |i| {
+        damaged[i] ^= 0x01;
+        const expected_err = if (i >= HistorySnapshot.magic.len and i < HistorySnapshot.magic.len + 4)
+            error.UnsupportedVersion
+        else
+            error.Corrupt;
+        try testing.expectError(expected_err, HistorySnapshot.decode(testing.allocator, damaged));
+        damaged[i] = encoded_snap[i];
+    }
 }

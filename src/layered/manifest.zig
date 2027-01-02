@@ -12,8 +12,15 @@ const Xid = @import("../transactions.zig").Xid;
 
 pub const Error = blob_store_mod.Error || format.Error || error{
     Fenced,
+    ReadOnly,
     AlreadyInitialized,
     NotInitialized,
+    InvalidBranchName,
+};
+
+pub const OpenOptions = struct {
+    branch: ?[]const u8 = null,
+    record_history: bool = false,
 };
 
 pub const CheckpointCommit = struct {
@@ -45,6 +52,10 @@ pub const ManifestStore = struct {
     etag: Etag,
     next_seq_alloc: u64 = 1,
     fenced: std.atomic.Value(bool) = .init(false),
+    branch_buf: [format.max_branch_name_len]u8 = undefined,
+    branch_len: u8 = 0,
+    record_history: bool = false,
+    read_only: bool = false,
 
     /// Creates a new database manifest in an empty bucket (`If-None-Match: *`).
     pub fn create(
@@ -54,9 +65,29 @@ pub const ManifestStore = struct {
         system_id: u64,
         next_xid: Xid,
     ) Error!ManifestStore {
+        return createWithOptions(gpa, io, blob_store, system_id, next_xid, .{});
+    }
+
+    pub fn createWithOptions(
+        gpa: Allocator,
+        io: Io,
+        blob_store: BlobStore,
+        system_id: u64,
+        next_xid: Xid,
+        options: OpenOptions,
+    ) Error!ManifestStore {
+        var branch_buf: [format.max_branch_name_len]u8 = undefined;
+        var branch_len: u8 = 0;
+        if (options.branch) |b| {
+            if (!format.isValidBranchName(b)) return error.InvalidBranchName;
+            @memcpy(branch_buf[0..b.len], b);
+            branch_len = @intCast(b.len);
+        }
+
+        const initial_epoch = try reserveBucketEpoch(gpa, blob_store, system_id, 1, options.branch != null);
         var m: format.Manifest = .{
             .system_id = system_id,
-            .epoch = 1,
+            .epoch = initial_epoch,
             .generation = 1,
             .next_seq = 1,
             .checkpoint_lsn = 0,
@@ -68,10 +99,16 @@ pub const ManifestStore = struct {
         const encoded = try m.encode(gpa);
         defer gpa.free(encoded);
 
-        const etag = blob_store.put(format.manifest_key, encoded, .absent) catch |err| switch (err) {
+        var key_buf: [128]u8 = undefined;
+        const key = format.branchManifestKey(&key_buf, options.branch);
+        const etag = blob_store.put(key, encoded, .absent) catch |err| switch (err) {
             error.PreconditionFailed => return error.AlreadyInitialized,
             else => return err,
         };
+
+        if (options.record_history) {
+            try writeHistorySnapshot(gpa, io, blob_store, options.branch, m);
+        }
 
         return .{
             .gpa = gpa,
@@ -80,12 +117,34 @@ pub const ManifestStore = struct {
             .manifest = m,
             .etag = etag,
             .next_seq_alloc = m.next_seq,
+            .branch_buf = branch_buf,
+            .branch_len = branch_len,
+            .record_history = options.record_history,
         };
     }
 
     /// Opens an existing manifest and fences any previous writer by bumping the epoch via CAS.
     pub fn openAndTakeOver(gpa: Allocator, io: Io, blob_store: BlobStore) Error!ManifestStore {
-        const obj = blob_store.get(gpa, format.manifest_key) catch |err| switch (err) {
+        return openAndTakeOverWithOptions(gpa, io, blob_store, .{});
+    }
+
+    pub fn openAndTakeOverWithOptions(
+        gpa: Allocator,
+        io: Io,
+        blob_store: BlobStore,
+        options: OpenOptions,
+    ) Error!ManifestStore {
+        var branch_buf: [format.max_branch_name_len]u8 = undefined;
+        var branch_len: u8 = 0;
+        if (options.branch) |b| {
+            if (!format.isValidBranchName(b)) return error.InvalidBranchName;
+            @memcpy(branch_buf[0..b.len], b);
+            branch_len = @intCast(b.len);
+        }
+
+        var key_buf: [128]u8 = undefined;
+        const key = format.branchManifestKey(&key_buf, options.branch);
+        const obj = blob_store.get(gpa, key) catch |err| switch (err) {
             error.NotFound => return error.NotInitialized,
             else => return err,
         };
@@ -94,16 +153,25 @@ pub const ManifestStore = struct {
         var m = try format.Manifest.decode(gpa, obj.bytes);
         errdefer m.deinit(gpa);
 
-        m.epoch += 1;
+        // Ensure the prior committed manifest state is present in history if history is enabled.
+        if (options.record_history) {
+            try writeHistorySnapshot(gpa, io, blob_store, options.branch, m);
+        }
+
+        m.epoch = try reserveBucketEpoch(gpa, blob_store, m.system_id, m.epoch + 1, options.branch != null);
         m.generation += 1;
 
         const encoded = try m.encode(gpa);
         defer gpa.free(encoded);
 
-        const new_etag = blob_store.put(format.manifest_key, encoded, .{ .matches = obj.etag }) catch |err| switch (err) {
+        const new_etag = blob_store.put(key, encoded, .{ .matches = obj.etag }) catch |err| switch (err) {
             error.PreconditionFailed => return error.Fenced,
             else => return err,
         };
+
+        if (options.record_history) {
+            try writeHistorySnapshot(gpa, io, blob_store, options.branch, m);
+        }
 
         return .{
             .gpa = gpa,
@@ -112,17 +180,189 @@ pub const ManifestStore = struct {
             .manifest = m,
             .etag = new_etag,
             .next_seq_alloc = m.next_seq,
+            .branch_buf = branch_buf,
+            .branch_len = branch_len,
+            .record_history = options.record_history,
         };
+    }
+
+    /// Opens an existing manifest in read-only replica mode without bumping the epoch or fencing the active writer.
+    pub fn openReadOnly(gpa: Allocator, io: Io, blob_store: BlobStore) Error!ManifestStore {
+        return openReadOnlyWithOptions(gpa, io, blob_store, .{});
+    }
+
+    pub fn openReadOnlyWithOptions(
+        gpa: Allocator,
+        io: Io,
+        blob_store: BlobStore,
+        options: OpenOptions,
+    ) Error!ManifestStore {
+        var branch_buf: [format.max_branch_name_len]u8 = undefined;
+        var branch_len: u8 = 0;
+        if (options.branch) |b| {
+            if (!format.isValidBranchName(b)) return error.InvalidBranchName;
+            @memcpy(branch_buf[0..b.len], b);
+            branch_len = @intCast(b.len);
+        }
+
+        var key_buf: [128]u8 = undefined;
+        const key = format.branchManifestKey(&key_buf, options.branch);
+        const obj = blob_store.get(gpa, key) catch |err| switch (err) {
+            error.NotFound => return error.NotInitialized,
+            else => return err,
+        };
+        defer gpa.free(obj.bytes);
+
+        const m = try format.Manifest.decode(gpa, obj.bytes);
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .blob_store = blob_store,
+            .manifest = m,
+            .etag = obj.etag,
+            .next_seq_alloc = m.next_seq,
+            .branch_buf = branch_buf,
+            .branch_len = branch_len,
+            .record_history = false,
+            .read_only = true,
+        };
+    }
+
+    /// Polls the bucket manifest ETag and reloads `manifest` if a newer commit was published.
+    /// Returns `true` when the manifest changed. Never modifies S3 or bumps the epoch.
+    pub fn refreshReadOnly(ms: *ManifestStore) Error!bool {
+        ms.mutex.lockUncancelable(ms.io);
+        defer ms.mutex.unlock(ms.io);
+
+        var key_buf: [128]u8 = undefined;
+        const key = format.branchManifestKey(&key_buf, ms.branchName());
+        const info = ms.blob_store.head(key) catch |err| switch (err) {
+            error.NotFound => return error.NotInitialized,
+            else => return err,
+        };
+        if (info.etag.eql(ms.etag)) return false;
+
+        const obj = ms.blob_store.get(ms.gpa, key) catch |err| switch (err) {
+            error.NotFound => return error.NotInitialized,
+            else => return err,
+        };
+        defer ms.gpa.free(obj.bytes);
+
+        const updated = try format.Manifest.decode(ms.gpa, obj.bytes);
+        ms.manifest.deinit(ms.gpa);
+        ms.manifest = updated;
+        ms.etag = obj.etag;
+        ms.next_seq_alloc = updated.next_seq;
+        return true;
     }
 
     /// Reads the manifest without modifying or taking over the epoch.
     pub fn readOnly(gpa: Allocator, blob_store: BlobStore) Error!format.Manifest {
-        const obj = blob_store.get(gpa, format.manifest_key) catch |err| switch (err) {
+        return readOnlyBranch(gpa, blob_store, null);
+    }
+
+    pub fn readOnlyBranch(gpa: Allocator, blob_store: BlobStore, branch: ?[]const u8) Error!format.Manifest {
+        if (branch) |b| if (!format.isValidBranchName(b)) return error.InvalidBranchName;
+        var key_buf: [128]u8 = undefined;
+        const key = format.branchManifestKey(&key_buf, branch);
+        const obj = blob_store.get(gpa, key) catch |err| switch (err) {
             error.NotFound => return error.NotInitialized,
             else => return err,
         };
         defer gpa.free(obj.bytes);
         return try format.Manifest.decode(gpa, obj.bytes);
+    }
+
+    pub fn branchName(ms: *const ManifestStore) ?[]const u8 {
+        if (ms.branch_len == 0) return null;
+        return ms.branch_buf[0..ms.branch_len];
+    }
+
+    /// Allocates a strictly unique writer epoch across the entire bucket (`main` + all branches).
+    pub fn reserveBucketEpoch(
+        gpa: Allocator,
+        blob_store: BlobStore,
+        system_id: u64,
+        min_epoch: u64,
+        force_persist: bool,
+    ) Error!u64 {
+        while (true) {
+            const existing = blob_store.get(gpa, format.epochs_key) catch |err| switch (err) {
+                error.NotFound => null,
+                else => return err,
+            };
+            if (existing) |obj| {
+                defer gpa.free(obj.bytes);
+                const counter = try format.EpochCounter.decode(obj.bytes);
+                if (counter.system_id != system_id) return error.Corrupt;
+                const allocated = @max(counter.max_epoch + 1, min_epoch);
+                const updated: format.EpochCounter = .{ .system_id = system_id, .max_epoch = allocated };
+                var buf: [format.EpochCounter.len]u8 = undefined;
+                updated.encode(&buf);
+                _ = blob_store.put(format.epochs_key, &buf, .{ .matches = obj.etag }) catch |err| switch (err) {
+                    error.PreconditionFailed => continue,
+                    else => return err,
+                };
+                return allocated;
+            }
+
+            if (!force_persist) return min_epoch;
+
+            var max_seen: u64 = 0;
+            if (readOnlyBranch(gpa, blob_store, null)) |main_m| {
+                var mm = main_m;
+                defer mm.deinit(gpa);
+                max_seen = @max(max_seen, mm.epoch);
+            } else |err| switch (err) {
+                error.NotInitialized => {},
+                else => return err,
+            }
+
+            const branch_objs = try blob_store.list(gpa, "branches/");
+            defer BlobStore.freeList(gpa, branch_objs);
+            for (branch_objs) |item| {
+                const b = format.parseBranchManifestKey(item.key) orelse continue;
+                var bm = readOnlyBranch(gpa, blob_store, b) catch |err| switch (err) {
+                    error.NotInitialized => continue,
+                    else => return err,
+                };
+                defer bm.deinit(gpa);
+                max_seen = @max(max_seen, bm.epoch);
+            }
+
+            const allocated = @max(max_seen + 1, min_epoch);
+            const initial: format.EpochCounter = .{ .system_id = system_id, .max_epoch = allocated };
+            var buf: [format.EpochCounter.len]u8 = undefined;
+            initial.encode(&buf);
+            _ = blob_store.put(format.epochs_key, &buf, .absent) catch |err| switch (err) {
+                error.PreconditionFailed => continue,
+                else => return err,
+            };
+            return allocated;
+        }
+    }
+
+    pub fn writeHistorySnapshot(
+        gpa: Allocator,
+        io: Io,
+        blob_store: BlobStore,
+        branch: ?[]const u8,
+        m: format.Manifest,
+    ) Error!void {
+        const now_ns: i64 = @intCast(Io.Clock.real.now(io).nanoseconds);
+        const snap: format.HistorySnapshot = .{
+            .timestamp_ns = now_ns,
+            .manifest = m,
+        };
+        const encoded = try snap.encode(gpa);
+        defer gpa.free(encoded);
+
+        var key_buf: [192]u8 = undefined;
+        const key = format.historyKey(&key_buf, branch, m.epoch, m.generation);
+        _ = blob_store.put(key, encoded, .absent) catch |err| switch (err) {
+            error.PreconditionFailed => {},
+            else => return err,
+        };
     }
 
     pub fn deinit(ms: *ManifestStore) void {
@@ -144,6 +384,24 @@ pub const ManifestStore = struct {
         ms.mutex.lockUncancelable(ms.io);
         defer ms.mutex.unlock(ms.io);
         return ms.manifest.epoch;
+    }
+
+    pub fn generation(ms: *ManifestStore) u64 {
+        ms.mutex.lockUncancelable(ms.io);
+        defer ms.mutex.unlock(ms.io);
+        return ms.manifest.generation;
+    }
+
+    pub fn checkpointLsn(ms: *ManifestStore) Lsn {
+        ms.mutex.lockUncancelable(ms.io);
+        defer ms.mutex.unlock(ms.io);
+        return ms.manifest.checkpoint_lsn;
+    }
+
+    pub fn walEndLsn(ms: *ManifestStore) Lsn {
+        ms.mutex.lockUncancelable(ms.io);
+        defer ms.mutex.unlock(ms.io);
+        return ms.manifest.wal_end_lsn;
     }
 
     /// Allocates a monotonically increasing sequence number for layers, relation creations, and truncations.
@@ -360,10 +618,14 @@ pub const ManifestStore = struct {
     }
 
     fn commitCandidateLocked(ms: *ManifestStore, candidate: *format.Manifest) Error!void {
+        if (ms.read_only) return error.ReadOnly;
+
         const encoded = try candidate.encode(ms.gpa);
         defer ms.gpa.free(encoded);
 
-        const new_etag = ms.blob_store.put(format.manifest_key, encoded, .{ .matches = ms.etag }) catch |err| switch (err) {
+        var key_buf: [128]u8 = undefined;
+        const key = format.branchManifestKey(&key_buf, ms.branchName());
+        const new_etag = ms.blob_store.put(key, encoded, .{ .matches = ms.etag }) catch |err| switch (err) {
             error.PreconditionFailed => {
                 ms.fenced.store(true, .release);
                 return error.Fenced;
@@ -383,6 +645,10 @@ pub const ManifestStore = struct {
             .next_xid = 0,
         };
         ms.etag = new_etag;
+
+        if (ms.record_history) {
+            try writeHistorySnapshot(ms.gpa, ms.io, ms.blob_store, ms.branchName(), ms.manifest);
+        }
     }
 
     pub fn cloneLayers(ms: *ManifestStore, gpa: Allocator) Allocator.Error![]format.LayerEntry {
@@ -503,4 +769,42 @@ test "epoch takeover fences a paused old writer" {
     try testing.expectEqual(2, snap.epoch);
     try testing.expectEqual(300, snap.wal_end_lsn);
     try testing.expectEqual(2, snap.wal_objects.len);
+}
+
+test "branch epoch reservation, history snapshots, and read-only refresh" {
+    var blobs: blob_store_mod.MemoryBlobStore = .init(testing.allocator, testing.io);
+    defer blobs.deinit();
+    const bs = blobs.store();
+
+    var main_ms: ManifestStore = try .createWithOptions(testing.allocator, testing.io, bs, 77, 3, .{
+        .record_history = true,
+    });
+    defer main_ms.deinit();
+    try testing.expectEqual(1, main_ms.epoch());
+
+    var replica: ManifestStore = try .openReadOnly(testing.allocator, testing.io, bs);
+    defer replica.deinit();
+    try testing.expectEqual(false, try replica.refreshReadOnly());
+    try testing.expectError(error.ReadOnly, replica.appendWalEntry(.{ .epoch = 1, .start_lsn = 0, .end_lsn = 10 }));
+
+    try main_ms.appendWalEntry(.{ .epoch = 1, .start_lsn = 0, .end_lsn = 64 });
+    try testing.expectEqual(true, try replica.refreshReadOnly());
+    try testing.expectEqual(64, replica.walEndLsn());
+    try testing.expectEqual(false, try replica.refreshReadOnly());
+
+    // Branch manifest allocates unique bucket-wide epoch without colliding with main.
+    var branch_ms: ManifestStore = try .createWithOptions(testing.allocator, testing.io, bs, 77, 3, .{
+        .branch = "dev",
+        .record_history = true,
+    });
+    defer branch_ms.deinit();
+    try testing.expect(branch_ms.epoch() > main_ms.epoch());
+
+    const hist = try bs.list(testing.allocator, "history/");
+    defer BlobStore.freeList(testing.allocator, hist);
+    try testing.expectEqual(2, hist.len);
+
+    const branch_hist = try bs.list(testing.allocator, "branches/dev/history/");
+    defer BlobStore.freeList(testing.allocator, branch_hist);
+    try testing.expectEqual(1, branch_hist.len);
 }
