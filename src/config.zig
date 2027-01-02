@@ -125,6 +125,32 @@ pub const definitions = [_]Definition{
     onServer(choice("log_level", "info", &.{ "debug", "info", "warning", "error" }, "Lowest level that is logged")),
     onServer(boolean("fsync", true, "Wait for data to reach stable storage")),
 
+    onServer(string("s3_bucket", "", "S3 bucket for layered page storage, or empty for local storage")),
+    onServer(string("s3_prefix", "", "Prefix added to S3 keys")),
+    onServer(string("s3_region", "us-east-1", "AWS region for S3 requests")),
+    onServer(string("s3_endpoint", "", "Custom S3 endpoint URL, or empty for AWS S3")),
+    onServer(choice("s3_path_style", "auto", &.{ "auto", "true", "false" }, "Use path-style S3 URLs (auto, true, false)")),
+    onServer(choice("commit_durability", "remote", &.{ "remote", "local" }, "Where committed transactions must be durable: remote or local")),
+    .{
+        .name = "disk_cache_size",
+        .kind = .{ .integer = .{ .default = 64 * mib, .min = 0, .max = 1 << 44, .unit = .bytes } },
+        .description = "Size of the local disk cache for S3 layer indexes and pages",
+        .context = .server,
+    },
+    .{
+        .name = "wal_upload_batch_size",
+        .kind = .{ .integer = .{ .default = 1 * mib, .min = 1 * kib, .max = 1 << 30, .unit = .bytes } },
+        .description = "WAL batch size before uploading to S3 in local commit durability mode",
+        .context = .server,
+    },
+    onServer(timeout("wal_upload_interval", 200, max_timeout, "Maximum time between WAL uploads to S3 in local commit durability mode")),
+    .{
+        .name = "compaction_threshold",
+        .kind = .{ .integer = .{ .default = 8, .min = 2, .max = 10_000 } },
+        .description = "Minimum number of S3 layers before compaction runs",
+        .context = .server,
+    },
+
     timeout("statement_timeout", 0, max_timeout, "Time a statement may run, 0 for no limit"),
     timeout("lock_timeout", 0, max_timeout, "Time a statement may wait for a lock, 0 for no limit"),
     .{
@@ -297,6 +323,26 @@ pub const Config = struct {
             return diag.fail(.config_file_error, "unexpected text after quoted value", .{});
         }
         return config.set(diag, name, buffer[0..len], .file);
+    }
+
+    pub fn formatFlagSettings(config: *const Config, gpa: Allocator) Allocator.Error![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        for (definitions, config.settings, 0..) |definition, setting, i| {
+            if (setting.source != .flag) continue;
+            const formatted = try formatValue(a, i, setting.value);
+            try out.appendSlice(gpa, definition.name);
+            try out.appendSlice(gpa, " = '");
+            for (formatted) |c| {
+                if (c == '\'') try out.append(gpa, '\'');
+                try out.append(gpa, c);
+            }
+            try out.appendSlice(gpa, "'\n");
+        }
+        return out.toOwnedSlice(gpa);
     }
 };
 

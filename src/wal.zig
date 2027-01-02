@@ -50,6 +50,11 @@ pub const Record = struct {
 
 pub const Range = struct { start: Lsn, end: Lsn };
 
+pub const RemoteSync = struct {
+    ptr: *anyopaque,
+    syncFn: *const fn (*anyopaque, lsn: Lsn) Error!void,
+};
+
 const header_len = 10;
 /// Enough for the image of a page and more. Longer lengths are damage.
 pub const max_record_len = 32 * 1024;
@@ -211,6 +216,8 @@ pub const Wal = struct {
     flush_done: Io.Condition = .init,
     is_flushing: bool = false,
     flush_count: std.atomic.Value(u64) = .init(0),
+    remote_sync: ?RemoteSync = null,
+    local_sync: bool = true,
 
     /// Starts the log of a new database.
     pub fn create(gpa: Allocator, io: Io, files: Files, system_id: u64, options: Options) Error!Wal {
@@ -385,14 +392,28 @@ pub const Wal = struct {
     }
 
     fn flushPending(w: *Wal) Error!void {
-        w.write_mutex.lockUncancelable(w.io);
-        defer w.write_mutex.unlock(w.io);
         if (w.hasFailed()) return error.InputOutput;
         errdefer w.fail();
-        try w.writePending();
-        if (w.flushed.load(.acquire) == w.written.load(.acquire)) return;
-        w.file.?.sync() catch |err| return mapError(err);
-        w.flushed.store(w.written.load(.acquire), .release);
+        const target = target: {
+            w.write_mutex.lockUncancelable(w.io);
+            defer w.write_mutex.unlock(w.io);
+            try w.writePending();
+            const written = w.written.load(.acquire);
+            if (w.remote_sync == null) {
+                if (w.flushed.load(.acquire) == written) return;
+                w.file.?.sync() catch |err| return mapError(err);
+                w.flushed.store(written, .release);
+                _ = w.flush_count.fetchAdd(1, .monotonic);
+                return;
+            }
+            if (w.local_sync) {
+                if (w.file) |file| file.sync() catch |err| return mapError(err);
+            }
+            break :target written;
+        };
+        if (w.flushed.load(.acquire) >= target) return;
+        try w.remote_sync.?.syncFn(w.remote_sync.?.ptr, target);
+        w.flushed.store(target, .release);
         _ = w.flush_count.fetchAdd(1, .monotonic);
     }
 
@@ -403,6 +424,36 @@ pub const Wal = struct {
         if (w.hasFailed()) return error.InputOutput;
         errdefer w.fail();
         try w.writePending();
+    }
+
+    /// Writes buffered records up to `end_lsn` to local segments if needed, and returns the raw
+    /// bytes in `[start, end_lsn)`.
+    pub fn readRange(w: *Wal, gpa: Allocator, start: Lsn, end_lsn: Lsn) Error![]u8 {
+        if (end_lsn <= start) return try gpa.alloc(u8, 0);
+        const bytes = try gpa.alloc(u8, @intCast(end_lsn - start));
+        errdefer gpa.free(bytes);
+
+        w.write_mutex.lockUncancelable(w.io);
+        defer w.write_mutex.unlock(w.io);
+        if (w.hasFailed()) return error.InputOutput;
+        try w.writePending();
+        if (end_lsn > w.written.load(.acquire)) return error.InputOutput;
+
+        var pos = start;
+        var out_at: usize = 0;
+        while (pos < end_lsn) {
+            const number = pos / w.segment_size;
+            const offset = pos % w.segment_size;
+            const chunk_len: usize = @intCast(@min(end_lsn - pos, w.segment_size - offset));
+            var path: PathBuffer = undefined;
+            const file = w.files.open(pathOf(&path, number), .never) catch |err| return mapError(err);
+            defer file.close();
+            const got = file.read(bytes[out_at..][0..chunk_len], offset) catch |err| return mapError(err);
+            if (got != chunk_len) return error.InputOutput;
+            pos += chunk_len;
+            out_at += chunk_len;
+        }
+        return bytes;
     }
 
     fn writePending(w: *Wal) Error!void {
@@ -417,10 +468,10 @@ pub const Wal = struct {
             at += len;
             if (at % w.segment_size == 0) {
                 // Only the last segment ever holds bytes that are not durable.
-                w.file.?.sync() catch |err| return mapError(err);
+                if (w.local_sync or w.remote_sync == null) w.file.?.sync() catch |err| return mapError(err);
                 w.file.?.close();
                 w.file = null;
-                w.flushed.store(at, .release);
+                if (w.remote_sync == null) w.flushed.store(at, .release);
             }
             w.written.store(at, .release);
         }

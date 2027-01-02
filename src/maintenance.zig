@@ -28,6 +28,11 @@ pub const Maintenance = struct {
         errdefer m.stop();
         try m.group.concurrent(io, runCheckpoints, .{m});
         try m.group.concurrent(io, runWrites, .{m});
+        if (database.options.s3) |s3| {
+            if (s3.commit_durability == .local) {
+                try m.group.concurrent(io, runWalUploads, .{m});
+            }
+        }
     }
 
     pub fn stop(m: *Maintenance) void {
@@ -53,6 +58,17 @@ pub const Maintenance = struct {
             if (m.database.checkpoint(&diag)) {
                 m.logger.log(.debug, "checkpoint complete", .{ .position = m.database.control.checkpoint });
                 interval = check_interval;
+                if (m.database.compactIfNeeded()) |res| {
+                    if (res.compacted) {
+                        m.logger.log(.debug, "compaction complete", .{
+                            .layers_removed = res.layers_removed,
+                            .pages_kept = res.pages_kept,
+                            .objects_deleted = res.objects_deleted,
+                        });
+                    }
+                } else |err| {
+                    m.logger.log(.err, "compaction failed", .{ .reason = @errorName(err) });
+                }
             } else |_| {
                 m.logger.log(.err, "checkpoint failed", .{ .reason = diag.report.?.message });
                 interval = retry_interval;
@@ -65,6 +81,24 @@ pub const Maintenance = struct {
             if (m.database.hasFailed()) return;
             // Whoever needs the place will try again, and tell the client.
             _ = m.database.pool.writeAhead(max_writes) catch 0;
+        }
+    }
+
+    fn runWalUploads(m: *Maintenance) void {
+        const wal_interval = if (m.database.options.s3) |s3| s3.wal_upload_interval else check_interval;
+        const poll = if (wal_interval.nanoseconds > 0)
+            Io.Duration.fromNanoseconds(@min(wal_interval.nanoseconds, check_interval.nanoseconds))
+        else
+            check_interval;
+        while (!m.sleep(poll)) {
+            if (m.database.hasFailed()) return;
+            _ = m.database.uploadWalIfDue() catch |err| {
+                if (err == error.Fenced) {
+                    m.logger.log(.err, "writer fenced during WAL upload", .{});
+                    return;
+                }
+                m.logger.log(.err, "WAL upload failed", .{ .reason = @errorName(err) });
+            };
         }
     }
 };

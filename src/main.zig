@@ -18,6 +18,7 @@ pub fn main(init: std.process.Init) !u8 {
         .stdin = &stdin.interface,
         .stdout = &stdout.interface,
         .stderr = &stderr.interface,
+        .environ = init.environ_map,
     }, user_args);
 
     try stdout.interface.flush();

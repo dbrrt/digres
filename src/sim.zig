@@ -367,6 +367,7 @@ pub const Sim = struct {
         vtable.sleep = ioSleep;
         vtable.random = ioRandom;
         vtable.randomSecure = ioRandomSecure;
+        vtable.swapCancelProtection = ioSwapCancelProtection;
         break :vtable vtable;
     };
 
@@ -385,6 +386,11 @@ pub const Sim = struct {
 
     fn ioRandom(userdata: ?*anyopaque, buffer: []u8) void {
         self(userdata.?).random().bytes(buffer);
+    }
+
+    /// Nothing is ever canceled here.
+    fn ioSwapCancelProtection(_: ?*anyopaque, _: Io.CancelProtection) Io.CancelProtection {
+        return .unblocked;
     }
 
     fn ioRandomSecure(userdata: ?*anyopaque, buffer: []u8) Io.RandomSecureError!void {

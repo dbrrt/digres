@@ -7,7 +7,8 @@ const posix = std.posix;
 const access = @import("access.zig");
 const Control = @import("control.zig").Control;
 const credentials = @import("credentials.zig");
-const Database = @import("database.zig").Database;
+const database_mod = @import("database.zig");
+const Database = database_mod.Database;
 const DirFiles = @import("files.zig").DirFiles;
 const Diagnostics = @import("diag.zig").Diagnostics;
 const SqlError = @import("diag.zig").Error;
@@ -16,7 +17,7 @@ const config_file = "digres.conf";
 const access_file = "digres.access";
 const lock_file = "digres.lock";
 
-const default_config =
+pub const default_config =
     \\# Digres settings. Changes take effect when the server starts.
     \\#listen_address = '127.0.0.1'
     \\#port = 5432
@@ -26,12 +27,33 @@ const default_config =
     \\#checkpoint_timeout = 5min
     \\#max_wal_size = 1GB
     \\#log_level = info
+    \\#s3_bucket = ''
+    \\#s3_prefix = ''
+    \\#s3_region = 'us-east-1'
+    \\#s3_endpoint = ''
+    \\#s3_path_style = 'auto'
+    \\#commit_durability = 'remote'
+    \\#disk_cache_size = 64MB
+    \\#wal_upload_batch_size = 1MB
+    \\#wal_upload_interval = 200ms
+    \\#compaction_threshold = 8
     \\
 ;
 
 const poll_interval: Io.Duration = .fromMilliseconds(50);
 
 pub fn initDirectory(io: Io, gpa: Allocator, diag: *Diagnostics, path: []const u8) SqlError!void {
+    return initDirectoryWithOptions(io, gpa, diag, path, default_config, .{});
+}
+
+pub fn initDirectoryWithOptions(
+    io: Io,
+    gpa: Allocator,
+    diag: *Diagnostics,
+    path: []const u8,
+    config_text: []const u8,
+    options: database_mod.Options,
+) SqlError!void {
     const dir = Io.Dir.cwd().createDirPathOpen(io, path, .{
         .open_options = .{ .iterate = true },
         .permissions = .fromMode(0o700),
@@ -46,13 +68,15 @@ pub fn initDirectory(io: Io, gpa: Allocator, diag: *Diagnostics, path: []const u
         return err;
     }
 
-    dir.writeFile(io, .{ .sub_path = config_file, .data = default_config }) catch |err|
+    dir.writeFile(io, .{ .sub_path = config_file, .data = config_text }) catch |err|
         return ioFailure(diag, "write", config_file, err);
+    errdefer dir.deleteFile(io, config_file) catch {};
     dir.writeFile(io, .{ .sub_path = access_file, .data = access.default_file }) catch |err|
         return ioFailure(diag, "write", access_file, err);
+    errdefer dir.deleteFile(io, access_file) catch {};
     // The control file comes last: a directory without it was not fully created.
     var dir_files: DirFiles = .{ .io = io, .dir = dir };
-    try Database.create(io, gpa, diag, dir_files.files(), .{});
+    try Database.create(io, gpa, diag, dir_files.files(), options);
 }
 
 /// Proof that this process is the only server on a data directory.
@@ -74,6 +98,20 @@ pub const Owned = struct {
     /// Text of the access rules. Without the file there are none, so nobody gets in.
     pub fn readAccessRules(owned: Owned, io: Io, diag: *Diagnostics, gpa: Allocator) SqlError![]const u8 {
         return readText(io, diag, owned.dir, access_file, gpa);
+    }
+
+    /// Reads access rules, writing the default rules if the file is missing (for cold-starting
+    /// into an empty directory from S3).
+    pub fn ensureAccessRules(owned: Owned, io: Io, diag: *Diagnostics, gpa: Allocator) SqlError![]const u8 {
+        return owned.dir.readFileAlloc(io, access_file, gpa, .limited(1 << 20)) catch |err| switch (err) {
+            error.FileNotFound => {
+                owned.dir.writeFile(io, .{ .sub_path = access_file, .data = access.default_file }) catch |werr|
+                    return ioFailure(diag, "write", access_file, werr);
+                return gpa.dupe(u8, access.default_file) catch return diag.outOfMemory();
+            },
+            error.OutOfMemory => diag.outOfMemory(),
+            else => ioFailure(diag, "read", access_file, err),
+        };
     }
 };
 
@@ -107,7 +145,19 @@ pub fn setPassword(io: Io, diag: *Diagnostics, gpa: Allocator, path: []const u8,
 pub fn own(io: Io, diag: *Diagnostics, path: []const u8) SqlError!Owned {
     const dir = try openDirectory(io, diag, path);
     errdefer dir.close(io);
+    return try acquireLock(io, diag, path, dir);
+}
 
+/// Opens `path` and acquires the exclusive directory lock without requiring `digres.control`
+/// (used when starting from an empty directory backed by S3).
+pub fn ownForStart(io: Io, diag: *Diagnostics, path: []const u8) SqlError!Owned {
+    const dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err|
+        return ioFailure(diag, "open directory", path, err);
+    errdefer dir.close(io);
+    return try acquireLock(io, diag, path, dir);
+}
+
+fn acquireLock(io: Io, diag: *Diagnostics, path: []const u8, dir: Io.Dir) SqlError!Owned {
     const lock = dir.createFile(io, lock_file, .{
         .read = true,
         .truncate = false,

@@ -106,6 +106,11 @@ const CommitLog = struct {
         return std.fmt.bufPrint(buffer, directory ++ "/{x:0>8}", .{index}) catch unreachable;
     }
 
+    pub const DirtySegment = struct {
+        index: u32,
+        bytes: []u8,
+    };
+
     fn save(log: *CommitLog, gpa: Allocator, files: Files) files_mod.Error!void {
         var buffer: ?[]u8 = null;
         defer if (buffer) |bytes| gpa.free(bytes);
@@ -119,11 +124,47 @@ const CommitLog = struct {
                 buffer = try gpa.alloc(u8, Segment.file_len);
             }
             const bytes = buffer.?;
-            for (&segment.words, 0..) |*word, i| std.mem.writeInt(u64, bytes[4 + i * 8 ..][0..8], word.load(.acquire), .little);
-            std.mem.writeInt(u32, bytes[0..4], encoding.crc32c(bytes[4..]), .little);
+            encodeSegment(segment, bytes);
             var name: [32]u8 = undefined;
             try files.replace(path(&name, index), bytes);
         }
+    }
+
+    fn saveAndCollectDirty(
+        log: *CommitLog,
+        gpa: Allocator,
+        files: Files,
+        out: *std.ArrayList(DirtySegment),
+    ) files_mod.Error!void {
+        var made_dir = false;
+        const count = @atomicLoad(usize, &log.count, .acquire);
+        for (log.table.load(.acquire).segments[0..count], 0..) |segment, index| {
+            if (!segment.is_dirty.swap(false, .acq_rel)) continue;
+            errdefer segment.is_dirty.store(true, .release);
+            if (!made_dir) {
+                try files.makePath(directory);
+                made_dir = true;
+            }
+            const bytes = try gpa.alloc(u8, Segment.file_len);
+            errdefer gpa.free(bytes);
+            encodeSegment(segment, bytes);
+            var name: [32]u8 = undefined;
+            try files.replace(path(&name, index), bytes);
+            try out.append(gpa, .{ .index = @intCast(index), .bytes = bytes });
+        }
+    }
+
+    fn markDirty(log: *CommitLog, segments: []const DirtySegment) void {
+        const count = @atomicLoad(usize, &log.count, .acquire);
+        const table = log.table.load(.acquire);
+        for (segments) |seg| {
+            if (seg.index < count) table.segments[seg.index].is_dirty.store(true, .release);
+        }
+    }
+
+    fn encodeSegment(segment: *const Segment, bytes: []u8) void {
+        for (&segment.words, 0..) |*word, i| std.mem.writeInt(u64, bytes[4 + i * 8 ..][0..8], word.load(.acquire), .little);
+        std.mem.writeInt(u32, bytes[0..4], encoding.crc32c(bytes[4..]), .little);
     }
 
     /// Reads the files for ids below `limit`, which must all be there.
@@ -278,6 +319,8 @@ pub const Transactions = struct {
         t.parts.clearAndFree(t.gpa);
     }
 
+    pub const DirtySegment = CommitLog.DirtySegment;
+
     /// Stores the commits before a checkpoint that has begun, and perhaps later ones. Returns what
     /// the control file must remember.
     pub fn save(t: *Transactions, files: Files) files_mod.Error!Xid {
@@ -288,6 +331,23 @@ pub const Transactions = struct {
         };
         try t.log.save(t.gpa, files);
         return limit;
+    }
+
+    /// Saves dirty commit-log segments locally and appends copies of their encoded bytes to `out`
+    /// for remote upload. Callers own each `bytes` slice in `out`.
+    pub fn saveAndCollectDirty(t: *Transactions, gpa: Allocator, files: Files, out: *std.ArrayList(DirtySegment)) files_mod.Error!Xid {
+        const limit = limit: {
+            t.mutex.lockUncancelable(t.io);
+            defer t.mutex.unlock(t.io);
+            break :limit t.reserved;
+        };
+        try t.log.saveAndCollectDirty(gpa, files, out);
+        return limit;
+    }
+
+    /// Restores dirty flags on `segments` if a remote checkpoint upload fails.
+    pub fn markDirty(t: *Transactions, segments: []const DirtySegment) void {
+        t.log.markDirty(segments);
     }
 
     // Transactions
